@@ -4,7 +4,8 @@ use worker::{D1Database, Env, Method, Request, Response, Result};
 use crate::core::{
     http::{ApiError, ApiReply, ApiResult, json_response, read_json, request_id, valid_id},
     identity::{UserAccess, UserContext, authorize_user, require_internal_channel},
-    logging, storage,
+    logging::{self, RequestEvents},
+    storage,
 };
 use crate::{
     audit, catalog, credit,
@@ -167,11 +168,46 @@ pub(crate) async fn handle(request: Request, env: Env) -> Result<Response> {
     let method = request.inner().method();
     let route = route(request.method(), &path);
     let result = dispatch(&route, &path, request, &env, &id, started).await;
+    if let Err(error) = &result {
+        let order = match route {
+            Route::CreateOrder => Some(("created", "none")),
+            #[cfg(feature = "mock-payment")]
+            Route::MockPay(_) => Some(("paid", "mock")),
+            Route::Refund(_) => Some((
+                "refunded",
+                if logging::environment(&env) == "prod" {
+                    "none"
+                } else if cfg!(feature = "mock-payment") {
+                    "mock"
+                } else {
+                    "none"
+                },
+            )),
+            _ => None,
+        };
+        if let Some((action, provider)) = order {
+            RequestEvents::new(&env, &id).order(action, provider, Some(error));
+        }
+    }
+    if route == Route::Entitlement {
+        let (allowed, reason) = match &result {
+            Ok(reply) if reply.body["data"]["active"] == true => (true, "ok"),
+            Ok(_) => (false, "inactive"),
+            Err(error) => (false, error.code),
+        };
+        logging::event(
+            "billing.entitlement.checked",
+            logging::environment(&env),
+            &id,
+            [("allowed", json!(allowed)), ("reason", json!(reason))],
+            result.as_ref().is_err_and(|error| error.status >= 500),
+        );
+    }
     let (status, error_code, body) = match result {
         Ok(reply) => (reply.status, None, reply.body),
         Err(error) => (error.status, Some(error.code), error.body(&id)),
     };
-    if route != Route::Health || !(200..400).contains(&status) {
+    if !matches!(route, Route::Health | Route::Readiness) || !(200..300).contains(&status) {
         let code = if (200..400).contains(&status) {
             "none"
         } else {
@@ -182,7 +218,14 @@ pub(crate) async fn handle(request: Request, env: Env) -> Result<Response> {
             logging::environment(&env),
             &id,
             [
-                ("method", json!(method)),
+                (
+                    "method",
+                    json!(match method.as_str() {
+                        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" =>
+                            method.as_str(),
+                        _ => "OTHER",
+                    }),
+                ),
                 ("route", json!(route.label())),
                 ("status", json!(status)),
                 ("error_code", json!(code)),
@@ -293,7 +336,13 @@ async fn handle_user(
         }
         _ => {
             Orders::new(&db, context)
-                .dispatch(route, request, context.env, &user, context.request_id)
+                .dispatch(
+                    route,
+                    request,
+                    context.env,
+                    &user,
+                    RequestEvents::new(context.env, context.request_id),
+                )
                 .await
         }
     }

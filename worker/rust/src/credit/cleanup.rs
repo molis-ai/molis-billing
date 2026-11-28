@@ -7,6 +7,7 @@ use crate::{
         http::{ApiError, ApiResult, generated_id as new_id},
         idempotency::Audit,
         identity::{Owner, OwnerKind},
+        logging::RequestEvents,
         storage::{self, CommitFailure, integer, prepare},
     },
     maintenance::{BatchResult, CLEANUP_BATCH, MaintenanceLog},
@@ -54,7 +55,7 @@ pub(crate) async fn sync_due(
         if storage::now() >= deadline {
             break;
         }
-        match sync_until(db, &scope, now, log.request_id, deadline).await {
+        match sync_until(db, &scope, now, log.events, deadline).await {
             Ok(()) => result.processed += 1,
             Err(error) => {
                 result.failed += 1;
@@ -75,7 +76,7 @@ pub(super) async fn release_due_holds(
     db: &D1Database,
     scope: &CreditScope<'_>,
     now: i64,
-    request_id: &str,
+    events: RequestEvents<'_>,
     deadline: i64,
 ) -> ApiResult<()> {
     let mut values = scope.values().to_vec();
@@ -122,7 +123,7 @@ pub(super) async fn release_due_holds(
                 target_id: &row.id,
                 product: scope.product,
                 owner: scope.owner,
-                request_id,
+                request_id: events.id,
                 details: &detail,
                 created_at: now,
             };
@@ -148,9 +149,16 @@ pub(super) async fn release_due_holds(
                 .prepare(db, &audit)?,
             );
             match storage::commit(db, batch).await {
-                Ok(_) => break,
+                Ok(_) => {
+                    events.credit("hold_timeout", amount, None);
+                    break;
+                }
                 Err(CommitFailure::GuardRejected) if attempt < 3 => {}
-                Err(error) => return Err(error.into_api_error()),
+                Err(error) => {
+                    let error = error.into_api_error();
+                    events.credit("hold_timeout", amount, Some(&error));
+                    return Err(error);
+                }
             }
         }
     }

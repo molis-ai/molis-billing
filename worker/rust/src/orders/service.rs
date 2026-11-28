@@ -10,6 +10,7 @@ use crate::{
     core::http::{ApiError, ApiReply, ApiResult, generated_id as new_id, valid_id},
     core::idempotency::{self, Audit, RECEIPT_TTL_MS, Receipt, ReceiptKey, Success},
     core::identity::VerifiedUser,
+    core::logging::RequestEvents,
     core::pagination::Page,
     core::storage::{self, CommitFailure, db_result, integer, prepare},
     maintenance::{BatchResult, CLEANUP_BATCH, MaintenanceLog},
@@ -55,7 +56,7 @@ impl<'a> Orders<'a> {
         mut request: Request,
         env: &Env,
         user: &VerifiedUser,
-        request_id: &str,
+        events: RequestEvents<'_>,
     ) -> ApiResult<ApiReply> {
         let subject = Subject {
             product: &user.product,
@@ -66,16 +67,10 @@ impl<'a> Orders<'a> {
             Route::Entitlement => self.entitlement(subject).await.map(ApiReply::ok),
             Route::ListOrders => self.list(subject, &request).await.map(ApiReply::ok),
             Route::GetOrder(id) => self.get(subject, id).await.map(ApiReply::ok),
-            Route::CreateOrder => self.create(subject, user, &mut request, request_id).await,
+            Route::CreateOrder => self.create(subject, user, &mut request, events).await,
             #[cfg(feature = "mock-payment")]
-            Route::MockPay(id) => {
-                self.confirm(user, &request, env, id, request_id, false)
-                    .await
-            }
-            Route::Refund(id) => {
-                self.confirm(user, &request, env, id, request_id, true)
-                    .await
-            }
+            Route::MockPay(id) => self.confirm(user, &request, env, id, events, false).await,
+            Route::Refund(id) => self.confirm(user, &request, env, id, events, true).await,
             _ => Err(ApiError::NOT_FOUND),
         }
     }
@@ -162,8 +157,9 @@ impl<'a> Orders<'a> {
         subject: Subject<'_>,
         user: &VerifiedUser,
         request: &mut Request,
-        request_id: &str,
+        events: RequestEvents<'_>,
     ) -> ApiResult<ApiReply> {
+        let request_id = events.id;
         let key = idempotency::header(request)?;
         let body: CreateOrder = crate::core::http::read_json(request)
             .await?
@@ -235,7 +231,10 @@ impl<'a> Orders<'a> {
                 .prepare(self.db)?,
             ];
             match write.commit(self.db, batch, &audit_id, &reply, now).await {
-                Ok(_) => return Ok(reply),
+                Ok(_) => {
+                    events.order("created", "none", None);
+                    return Ok(reply);
+                }
                 Err(CommitFailure::GuardRejected) => now = self.retry_time(now).await?,
                 Err(CommitFailure::Database) => {
                     return write.recover(self.db, self.now).await;
@@ -262,7 +261,7 @@ impl<'a> Orders<'a> {
             if storage::now() >= deadline {
                 break;
             }
-            match self.expire(&order, log.request_id, self.now).await {
+            match self.expire(&order, log.events, self.now).await {
                 Ok(changed) => result.processed += usize::from(changed),
                 Err(error) => {
                     result.failed += 1;
@@ -273,7 +272,22 @@ impl<'a> Orders<'a> {
         Ok(result)
     }
 
-    pub(super) async fn expire(self, order: &Order, request_id: &str, now: i64) -> ApiResult<bool> {
+    pub(super) async fn expire(
+        self,
+        order: &Order,
+        events: RequestEvents<'_>,
+        now: i64,
+    ) -> ApiResult<bool> {
+        let result = self.expire_order(order, events.id, now).await;
+        match &result {
+            Ok(true) => events.order("expired", "none", None),
+            Ok(false) => {}
+            Err(error) => events.order("expired", "none", Some(error)),
+        }
+        result
+    }
+
+    async fn expire_order(self, order: &Order, request_id: &str, now: i64) -> ApiResult<bool> {
         let owner = order.owner();
         let audit_id = new_id();
         let values = [

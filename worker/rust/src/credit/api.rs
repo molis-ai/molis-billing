@@ -7,6 +7,7 @@ use crate::{
     core::{
         http::{ApiError, ApiReply, ApiResult},
         identity::{VerifiedUser, require_internal_channel},
+        logging::RequestEvents,
         pagination::Page,
         storage::{integer, prepare},
     },
@@ -28,7 +29,9 @@ pub(crate) async fn handle_user(
     let data = match route {
         Route::CreditBalance => {
             let at = ctx.now;
-            let period = snapshot::balance(db, &scope, at, ctx.request_id).await?;
+            let period =
+                snapshot::balance(db, &scope, at, RequestEvents::new(ctx.env, ctx.request_id))
+                    .await?;
             json!({
                 "product": scope.product, "ownerKind": scope.owner.kind, "ownerId": scope.owner.id,
                 "available": period.as_ref().map_or(0, |row| row.available),
@@ -120,5 +123,12 @@ pub(crate) async fn handle_internal(
     {
         return Err(ApiError::NOT_FOUND);
     }
-    mutations::handle(route, request, &ctx.db()?, ctx.now, ctx.request_id).await
+    mutations::handle(
+        route,
+        request,
+        &ctx.db()?,
+        ctx.now,
+        RequestEvents::new(ctx.env, ctx.request_id),
+    )
+    .await
 }

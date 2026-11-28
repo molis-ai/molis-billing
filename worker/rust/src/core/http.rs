@@ -125,18 +125,7 @@ pub(crate) fn valid_id(value: &str) -> bool {
 }
 
 pub(crate) async fn read_json<T: DeserializeOwned>(request: &mut Request) -> ApiResult<Option<T>> {
-    if request.inner().body().is_none() {
-        return Ok(None);
-    }
-    let mut body = Vec::new();
-    let mut stream = request.stream().map_err(|_| ApiError::INVALID_REQUEST)?;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| ApiError::INVALID_REQUEST)?;
-        if chunk.len() > MAX_BODY - body.len() {
-            return Err(ApiError::INVALID_REQUEST);
-        }
-        body.extend(chunk);
-    }
+    let body = read_body(request, MAX_BODY).await?;
     if body.is_empty() {
         return Ok(None);
     }
@@ -154,6 +143,22 @@ pub(crate) async fn read_json<T: DeserializeOwned>(request: &mut Request) -> Api
     serde_json::from_slice(&body)
         .map(Some)
         .map_err(|_| ApiError::INVALID_REQUEST)
+}
+
+pub(crate) async fn read_body(request: &mut Request, max: usize) -> ApiResult<Vec<u8>> {
+    if request.inner().body().is_none() {
+        return Ok(Vec::new());
+    }
+    let mut body = Vec::new();
+    let mut stream = request.stream().map_err(|_| ApiError::INVALID_REQUEST)?;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| ApiError::INVALID_REQUEST)?;
+        if chunk.len() > max - body.len() {
+            return Err(ApiError::INVALID_REQUEST);
+        }
+        body.extend(chunk);
+    }
+    Ok(body)
 }
 
 pub(crate) fn json_response(

@@ -21,7 +21,9 @@ function notFound(request, env, started) {
       event: 'billing.http.request',
       request_id: requestId,
       route: 'not_found',
-      method: request.method,
+      method: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].includes(request.method)
+        ? request.method
+        : 'OTHER',
       status: 404,
       error_code: 'NOT_FOUND',
       duration_ms: Math.max(0, Date.now() - started),

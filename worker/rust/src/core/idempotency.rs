@@ -15,6 +15,13 @@ pub(crate) const RECEIPT_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
 const KEY_QUERY: &str = "calling_service = ? AND actor_user_id = ? AND operation = ?
     AND product = ? AND owner_kind = ? AND owner_id = ? AND idempotency_key = ?";
 
+// Segmented settlements store one receipt per segment of the same request.
+const OTHER_ROUTE: &str = "SELECT 1 FROM billing_idempotency_receipt
+    WHERE calling_service=?1 AND actor_user_id=?2 AND product=?4 AND owner_kind=?5
+      AND owner_id=?6 AND idempotency_key=?7 AND expires_at>?8 AND operation<>?3
+      AND NOT (operation GLOB 'billing.credit.settle_[0-9]*'
+           AND ?3 GLOB 'billing.credit.settle_[0-9]*')";
+
 pub(crate) struct ReceiptKey<'a> {
     pub(crate) calling_service: &'a str,
     /// Use an empty string for a service actor with no user.
@@ -94,8 +101,12 @@ impl ReceiptKey<'_> {
         let mut values = self.values().to_vec();
         values.push(integer(now)?);
         db.prepare(format!(
-            "SELECT request_hash, response_status, response_json
-             FROM billing_idempotency_receipt WHERE {KEY_QUERY} AND expires_at > ?"
+            "SELECT COALESCE(own.request_hash, '') AS request_hash,
+                    COALESCE(own.response_status, 0) AS response_status,
+                    COALESCE(own.response_json, '') AS response_json
+             FROM (SELECT 1) AS request
+             LEFT JOIN billing_idempotency_receipt AS own ON {KEY_QUERY} AND expires_at > ?
+             WHERE own.request_hash IS NOT NULL OR EXISTS ({OTHER_ROUTE})"
         ))
         .bind(&values)
         .map_err(|_| ApiError::BILLING_UNAVAILABLE)
@@ -123,6 +134,11 @@ impl ReceiptKey<'_> {
         mut batch: Vec<D1PreparedStatement>,
         result: Success<'_>,
     ) -> std::result::Result<(), CommitFailure> {
+        let mut values = self.values().to_vec();
+        values.push(integer(result.created_at).map_err(|_| CommitFailure::Database)?);
+        let route_guard = storage::guard(db, &format!("NOT EXISTS ({OTHER_ROUTE})"), &values)
+            .map_err(|_| CommitFailure::Database)?;
+        batch.insert(0, route_guard);
         batch.extend(
             self.success(db, result)
                 .map_err(|_| CommitFailure::Database)?,

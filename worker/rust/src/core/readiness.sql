@@ -11,4 +11,4 @@ SELECT
   EXISTS (SELECT request_id FROM billing_audit LIMIT 1) AS audit,
   EXISTS (SELECT expires_at FROM billing_idempotency_receipt LIMIT 1) AS receipts,
   EXISTS (SELECT failure FROM billing_write_guard LIMIT 1) AS write_guard,
-  1 AS ok
+  EXISTS (SELECT 1 FROM sqlite_master WHERE type='index' AND name='billing_idempotency_route_scope') AS ok

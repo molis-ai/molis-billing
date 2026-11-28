@@ -5,7 +5,10 @@ use subtle::ConstantTimeEq;
 use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
 use worker::{Env, Request};
 
-use crate::core::http::{ApiError, ApiResult, valid_id};
+use crate::core::{
+    http::{ApiError, ApiResult, valid_id},
+    logging, storage,
+};
 
 const INTERNAL_HEADER: &str = "X-Molis-Internal-Secret";
 
@@ -226,18 +229,55 @@ async fn call_auth(
         })
         .ok_or(ApiError::UNAUTHENTICATED)?;
 
-    let raw = auth_fetch(
-        env.as_ref(),
-        path,
-        &authorization,
-        &body.to_string(),
+    let started = storage::now();
+    let result = fetch_auth(env, path, &authorization, &body.to_string(), request_id).await;
+    let (status, error) = match &result {
+        Ok((status, result)) => (*status, result.as_ref().err()),
+        Err(error) => (error.status, Some(error)),
+    };
+    logging::event(
+        "billing.upstream.request",
+        logging::environment(env),
         request_id,
-    )
-    .await
-    .map_err(|_| ApiError::AUTH_UNAVAILABLE)?;
+        [
+            ("upstream", json!("molis-auth")),
+            (
+                "action",
+                json!(if path == "/internal/v1/subjects/verify" {
+                    "authorize_user"
+                } else {
+                    "authorize_platform_audit"
+                }),
+            ),
+            ("status", json!(status)),
+            (
+                "outcome",
+                json!(if error.is_some() { "failed" } else { "success" }),
+            ),
+            (
+                "error_code",
+                json!(error.map_or("none", |error| error.code)),
+            ),
+            ("duration_ms", json!((storage::now() - started).max(0))),
+        ],
+        status >= 500,
+    );
+    result?.1
+}
+
+async fn fetch_auth(
+    env: &Env,
+    path: &str,
+    authorization: &str,
+    body: &str,
+    request_id: &str,
+) -> ApiResult<(u16, ApiResult<Value>)> {
+    let raw = auth_fetch(env.as_ref(), path, authorization, body, request_id)
+        .await
+        .map_err(|_| ApiError::AUTH_UNAVAILABLE)?;
     let mut response: AuthResponse =
         serde_json::from_str(&raw).map_err(|_| ApiError::AUTH_UNAVAILABLE)?;
-    match (response.status, response.result["error"]["code"].as_str()) {
+    let result = match (response.status, response.result["error"]["code"].as_str()) {
         (200, None) if response.result["data"].is_object() => Ok(response.result["data"].take()),
         (401, Some("UNAUTHENTICATED")) => Err(ApiError::UNAUTHENTICATED),
         (401, Some("SESSION_EXPIRED" | "SESSION_REVOKED")) => Err(ApiError::SESSION_EXPIRED),
@@ -245,7 +285,8 @@ async fn call_auth(
         (403, Some("FORBIDDEN")) => Err(ApiError::FORBIDDEN),
         (404, Some("NOT_FOUND")) => Err(ApiError::NOT_FOUND),
         _ => Err(ApiError::AUTH_UNAVAILABLE),
-    }
+    };
+    Ok((response.status, result))
 }
 
 #[derive(Deserialize)]

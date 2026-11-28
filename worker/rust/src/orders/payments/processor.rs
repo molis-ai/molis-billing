@@ -10,6 +10,7 @@ use crate::{
         http::{ApiError, ApiReply, ApiResult, generated_id as new_id, valid_id},
         idempotency::{self, Audit, ReceiptKey},
         identity::VerifiedUser,
+        logging::{self, RequestEvents},
         storage::{self, CommitFailure, prepare},
     },
     credit::{CreditScope, FirstMonthGrant, prepare_paid_first_month},
@@ -37,6 +38,13 @@ impl Kind {
         match self {
             Self::Payment => "PAYMENT",
             Self::Refund => "REFUND",
+        }
+    }
+
+    fn action(self) -> &'static str {
+        match self {
+            Self::Payment => "paid",
+            Self::Refund => "refunded",
         }
     }
 
@@ -79,17 +87,54 @@ fn active_adapter(_env: &Env) -> Option<&'static dyn PaymentProvider> {
 pub(crate) async fn webhook(
     orders: Orders<'_>,
     provider: &str,
-    mut request: Request,
+    request: Request,
     context: &RequestContext<'_>,
 ) -> ApiResult<ApiReply> {
-    let adapter = active_adapter(context.env)
+    let events = RequestEvents::new(context.env, context.request_id);
+    let result = receive_webhook(orders, provider, request, context.env, events).await;
+    let (outcome, error) = match &result {
+        Ok((_, true)) => ("accepted", None),
+        Ok((_, false)) => ("ignored", None),
+        Err(error) => ("rejected", Some(error)),
+    };
+    logging::event(
+        "billing.webhook.event",
+        events.env,
+        events.id,
+        [
+            (
+                "provider",
+                json!(match provider {
+                    "mock" => "mock",
+                    _ => "unknown",
+                }),
+            ),
+            ("outcome", json!(outcome)),
+            (
+                "error_code",
+                json!(error.map_or("none", |error| error.code)),
+            ),
+        ],
+        error.is_some_and(|error| error.status >= 500),
+    );
+    result.map(|(reply, _)| reply)
+}
+
+async fn receive_webhook(
+    orders: Orders<'_>,
+    provider: &str,
+    mut request: Request,
+    env: &Env,
+    events: RequestEvents<'_>,
+) -> ApiResult<(ApiReply, bool)> {
+    let adapter = active_adapter(env)
         .filter(|adapter| adapter.name() == provider)
         .ok_or(ApiError::NOT_FOUND)?;
-    let event = adapter.verify(&mut request, context.env).await?;
+    let event = adapter.verify(&mut request, env).await?;
     if !valid_id(&event.event_id) || !valid_id(&event.order_id) || !valid_id(&event.payment_id) {
         return Err(ApiError::INVALID_REQUEST);
     }
-    orders
+    let result = orders
         .apply_event(
             PaymentInput {
                 adapter,
@@ -100,9 +145,13 @@ pub(crate) async fn webhook(
                 write: None,
                 webhook: Some(&event),
             },
-            context.request_id,
+            events,
         )
-        .await
+        .await;
+    if let Err(error) = &result {
+        events.order(event.kind.action(), adapter.name(), Some(error));
+    }
+    result
 }
 
 struct PaymentInput<'a> {
@@ -148,7 +197,7 @@ impl Orders<'_> {
         request: &Request,
         env: &Env,
         id: &str,
-        request_id: &str,
+        events: RequestEvents<'_>,
         refund: bool,
     ) -> ApiResult<ApiReply> {
         let adapter = active_adapter(env).ok_or(if refund {
@@ -174,12 +223,18 @@ impl Orders<'_> {
                 write: Some(&write),
                 webhook: None,
             },
-            request_id,
+            events,
         )
         .await
+        .map(|(reply, _)| reply)
     }
 
-    async fn apply_event(self, input: PaymentInput<'_>, request_id: &str) -> ApiResult<ApiReply> {
+    async fn apply_event(
+        self,
+        input: PaymentInput<'_>,
+        events: RequestEvents<'_>,
+    ) -> ApiResult<(ApiReply, bool)> {
+        let request_id = events.id;
         let PaymentInput { adapter, write, .. } = input;
         let subject = write.map(|write| Subject {
             product: write.key.product,
@@ -209,12 +264,12 @@ impl Orders<'_> {
             if let Some(write) = write
                 && let Some(reply) = write.replay_receipt(storage::first_row(&receipt)?)?
             {
-                return Ok(reply);
+                return Ok((reply, false));
             }
             let existing: Option<StoredEvent> = storage::first_row(&existing)?;
             if let (Some(event), Some(row)) = (input.webhook, &existing) {
                 PaymentEvent::new(adapter.name(), event).verify(Some(row))?;
-                return ApiReply::stored(200, &row.response_json);
+                return ApiReply::stored(200, &row.response_json).map(|reply| (reply, false));
             }
             let mut order: Order = storage::first_row(&order)?.ok_or(ApiError::NOT_FOUND)?;
             let confirmation;
@@ -268,6 +323,7 @@ impl Orders<'_> {
                 None => record.original_result(&original, order.status)?,
             };
             let replayed = replay.is_some();
+            let mut granted = None;
             let reply = if let Some(replay) = replay {
                 if write.is_some() && event.kind == Kind::Refund {
                     // The receipt and event came from the same snapshot.
@@ -279,7 +335,7 @@ impl Orders<'_> {
                     Kind::Payment => {
                         if order.status_at(now) == Status::Expired {
                             if order.status == Status::PendingPayment
-                                && !self.expire(&order, request_id, now).await?
+                                && !self.expire(&order, events, now).await?
                             {
                                 continue;
                             }
@@ -302,7 +358,7 @@ impl Orders<'_> {
                             now,
                         )?;
                         if let Some((anchor, period)) = first_credit.as_ref() {
-                            batch.extend(prepare_paid_first_month(
+                            let statements = prepare_paid_first_month(
                                 self.db,
                                 &CreditScope {
                                     product: &product,
@@ -316,7 +372,11 @@ impl Orders<'_> {
                                     paid_at: now,
                                     request_id,
                                 },
-                            )?);
+                            )?;
+                            if !statements.is_empty() {
+                                granted = Some(order.monthly_credits);
+                            }
+                            batch.extend(statements);
                             #[cfg(feature = "test-fixture")]
                             self.test
                                 .stage_failed_grant(self.db, &mut batch, &event.order_id)?;
@@ -354,13 +414,21 @@ impl Orders<'_> {
                 None => storage::commit(self.db, batch).await.map(|_| ()),
             };
             match committed {
-                Ok(_) => return Ok(reply),
+                Ok(_) => {
+                    if !replayed {
+                        events.order(input.kind.action(), adapter.name(), None);
+                        if let Some(amount) = granted {
+                            events.credit("grant", amount, None);
+                        }
+                    }
+                    return Ok((reply, !replayed));
+                }
                 Err(CommitFailure::GuardRejected) => {
                     now = self.retry_time(now).await?;
                 }
                 Err(CommitFailure::Database) => {
                     if let Some(reply) = record.recover(self.db, write, now).await? {
-                        return Ok(reply);
+                        return Ok((reply, false));
                     }
                     // A callback may have won the event insert while a confirmation
                     // still needs a user receipt. Re-enter through the stored event.
@@ -374,14 +442,14 @@ impl Orders<'_> {
         if let Some(write) = write
             && let Some(reply) = write.replay(self.db, now).await?
         {
-            return Ok(reply);
+            return Ok((reply, false));
         }
         if let Some(event) = input.webhook
             && let Some(reply) = PaymentEvent::new(adapter.name(), event)
                 .recover(self.db, None, now)
                 .await?
         {
-            return Ok(reply);
+            return Ok((reply, false));
         }
         Err(ApiError::VERSION_CONFLICT)
     }

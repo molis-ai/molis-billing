@@ -89,7 +89,7 @@ function captureBillingLogs() {
   }
 }
 
-test('Rust and JavaScript request logs share the envelope and omit successful health checks', async (context) => {
+test('Rust and JavaScript request logs share the envelope and omit successful health and readiness checks', async (context) => {
   const logs = captureBillingLogs()
   const worker = startLocalRuntime({
     bindings: { MOLIS_ENVIRONMENT: 'test' },
@@ -111,11 +111,10 @@ test('Rust and JavaScript request logs share the envelope and omit successful he
   await fetch('/api/v1/readiness', 'ready', 200)
   await fetch('/api/v1/orders/do-not-log-order?token=do-not-log-query', 'blocked', 404)
 
-  const messages = await logs.waitFor(3)
-  assert.equal(messages.length, 3)
+  const messages = await logs.waitFor(2)
+  assert.equal(messages.length, 2)
   for (const [id, status, code, route, level] of [
     ['unready', 503, 'NOT_READY', '/api/v1/readiness', 'error'],
-    ['ready', 200, 'none', '/api/v1/readiness', 'log'],
     ['blocked', 404, 'NOT_FOUND', 'not_found', 'log'],
   ] as const) {
     const entry = messages.find(({ log }) => log.request_id === id)
