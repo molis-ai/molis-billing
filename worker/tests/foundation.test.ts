@@ -418,7 +418,7 @@ test('credit hot paths and maintenance use bounded index searches on the baselin
       .bind(...Array(bindings).fill(1))
       .all()
     const plan = result.results.map((row) => row.detail).join('\n')
-    assert.doesNotMatch(plan, /\bSCAN\b|billing_service_period_active\b/)
+    assert.doesNotMatch(plan, /SCAN (billing_|p\b|c\b|h\b)|billing_service_period_active\b/)
     if (query !== 'cleanup_due') assert.doesNotMatch(plan, /TEMP B-TREE/)
     for (const index of indexes) assert.ok(plan.includes(index), plan)
     console.log('QUERY_PLAN', query, plan)

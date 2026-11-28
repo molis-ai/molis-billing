@@ -6,6 +6,7 @@ use crate::core::{
     calendar::{Anchor, Period, boundary_at},
     http::{ApiError, ApiResult, generated_id as new_id},
     idempotency::Audit,
+    logging::RequestEvents,
     storage::{self, CommitFailure, guard, integer, prepare},
 };
 
@@ -79,24 +80,24 @@ pub(crate) async fn sync_credit_periods(
     db: &D1Database,
     scope: &CreditScope<'_>,
     now: i64,
-    request_id: &str,
+    events: RequestEvents<'_>,
 ) -> ApiResult<()> {
-    sync_until(db, scope, now, request_id, i64::MAX).await
+    sync_until(db, scope, now, events, i64::MAX).await
 }
 
 pub(super) async fn sync_until(
     db: &D1Database,
     scope: &CreditScope<'_>,
     now: i64,
-    request_id: &str,
+    events: RequestEvents<'_>,
     deadline: i64,
 ) -> ApiResult<()> {
     // Apply hold deadlines that fell before the month ended before archiving its buckets.
-    cleanup::release_due_holds(db, scope, now, request_id, deadline).await?;
+    cleanup::release_due_holds(db, scope, now, events, deadline).await?;
     if storage::now() >= deadline {
         return Ok(());
     }
-    archive_due(db, scope, now, request_id, deadline).await?;
+    archive_due(db, scope, now, events, deadline).await?;
     if storage::now() >= deadline {
         return Ok(());
     }
@@ -161,13 +162,14 @@ pub(super) async fn sync_until(
                 expires_at,
                 amount: row.monthly_credits,
             }
-            .commit(db, scope, now, request_id)
-            .await?;
+            .commit(db, scope, now, events)
+            .await
+            .inspect_err(|error| events.credit("grant", row.monthly_credits, Some(error)))?;
             archive_late_grants |= expires_at <= now;
         }
     }
     if archive_late_grants {
-        archive_due(db, scope, now, request_id, deadline).await?;
+        archive_due(db, scope, now, events, deadline).await?;
     }
     Ok(())
 }
@@ -259,10 +261,13 @@ impl Grant<'_> {
         db: &D1Database,
         scope: &CreditScope<'_>,
         now: i64,
-        request_id: &str,
+        events: RequestEvents<'_>,
     ) -> ApiResult<()> {
-        match storage::commit(db, self.prepare(db, scope, now, request_id)?).await {
-            Ok(_) => Ok(()),
+        match storage::commit(db, self.prepare(db, scope, now, events.id)?).await {
+            Ok(_) => {
+                events.credit("grant", self.amount, None);
+                Ok(())
+            }
             Err(CommitFailure::GuardRejected) => {
                 let completed = prepare(
                     db,
@@ -312,7 +317,7 @@ async fn archive_due(
     db: &D1Database,
     scope: &CreditScope<'_>,
     now: i64,
-    request_id: &str,
+    events: RequestEvents<'_>,
     deadline: i64,
 ) -> ApiResult<()> {
     let mut values = scope.values().to_vec();
@@ -328,11 +333,16 @@ async fn archive_due(
             if storage::now() >= deadline {
                 return Ok(());
             }
-            let batch = archive_batch(db, scope, &row, now, request_id)?;
+            let amount = row.available + row.reserved;
+            let batch = archive_batch(db, scope, &row, now, events.id)
+                .inspect_err(|error| events.credit("expire", amount, Some(error)))?;
             match storage::commit(db, batch).await {
-                Ok(_) => break,
+                Ok(_) => {
+                    events.credit("expire", amount, None);
+                    break;
+                }
                 Err(CommitFailure::GuardRejected) => {
-                    cleanup::release_due_holds(db, scope, now, request_id, deadline).await?;
+                    cleanup::release_due_holds(db, scope, now, events, deadline).await?;
                     let updated: Option<CreditPeriod> = prepare(
                         db,
                         "SELECT id, starts_at, expires_at, granted, available, reserved, consumed, version, status
@@ -344,11 +354,16 @@ async fn archive_due(
                     .map_err(|_| ApiError::BILLING_UNAVAILABLE)?;
                     let Some(updated) = updated else { break };
                     if attempt == 3 {
+                        events.credit("expire", amount, Some(&ApiError::VERSION_CONFLICT));
                         return Err(ApiError::VERSION_CONFLICT);
                     }
                     row = updated;
                 }
-                Err(error) => return Err(error.into_api_error()),
+                Err(error) => {
+                    let error = error.into_api_error();
+                    events.credit("expire", amount, Some(&error));
+                    return Err(error);
+                }
             }
         }
     }

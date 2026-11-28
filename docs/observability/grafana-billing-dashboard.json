@@ -1,0 +1,2229 @@
+{
+  "apiVersion": "dashboard.grafana.app/v2",
+  "kind": "Dashboard",
+  "metadata": {
+    "name": "molis-billing-observability-v2"
+  },
+  "spec": {
+    "title": "Molis Billing 监控看板",
+    "description": "Billing 业务及后端指标。环境单选，统一 schema 1。",
+    "tags": [
+      "molis",
+      "billing",
+      "cloudflare",
+      "loki"
+    ],
+    "annotations": [],
+    "cursorSync": "Off",
+    "editable": true,
+    "preload": false,
+    "elements": {
+      "kpi-availability": {
+        "kind": "Panel",
+        "spec": {
+          "id": 1,
+          "title": "核心 API 可用率",
+          "description": "按 2xx、3xx 和 5xx 计算，排除探针和 4xx。",
+          "links": [],
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "A",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "1 - (((sum (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]http[.]request\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", method=\"method\", route=\"route\", status=\"status\", error_code=\"error_code\", duration_ms=\"duration_ms\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]http[.]request\"\n| route!~\"/api/v1/(health|readiness)\" | status=~\"5[0-9]{2}\"\n| keep app_service\n[$__range]))) or (vector(0))) / (sum (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]http[.]request\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", method=\"method\", route=\"route\", status=\"status\", error_code=\"error_code\", duration_ms=\"duration_ms\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]http[.]request\"\n| route!~\"/api/v1/(health|readiness)\" | status=~\"[235][0-9]{2}\"\n| keep app_service\n[$__range]))))",
+                        "queryType": "instant"
+                      }
+                    }
+                  }
+                }
+              ],
+              "transformations": [],
+              "queryOptions": {
+                "maxDataPoints": 360
+              }
+            }
+          },
+          "vizConfig": {
+            "kind": "VizConfig",
+            "group": "stat",
+            "version": "13.0.0",
+            "spec": {
+              "options": {
+                "orientation": "auto",
+                "textMode": "value",
+                "colorMode": "value",
+                "graphMode": "none",
+                "justifyMode": "center",
+                "reduceOptions": {
+                  "calcs": [
+                    "lastNotNull"
+                  ],
+                  "values": false
+                }
+              },
+              "fieldConfig": {
+                "defaults": {
+                  "unit": "percentunit",
+                  "noValue": "—",
+                  "color": {
+                    "mode": "thresholds"
+                  },
+                  "thresholds": {
+                    "mode": "absolute",
+                    "steps": [
+                      {
+                        "color": "red",
+                        "value": null
+                      },
+                      {
+                        "color": "orange",
+                        "value": 0.99
+                      },
+                      {
+                        "color": "green",
+                        "value": 0.999
+                      }
+                    ]
+                  }
+                },
+                "overrides": []
+              }
+            }
+          }
+        }
+      },
+      "kpi-errors": {
+        "kind": "Panel",
+        "spec": {
+          "id": 2,
+          "title": "5xx 请求错误数",
+          "description": "当前时间窗口内的所有 5xx 响应。",
+          "links": [],
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "A",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "sum (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]http[.]request\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", method=\"method\", route=\"route\", status=\"status\", error_code=\"error_code\", duration_ms=\"duration_ms\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]http[.]request\" | status=~\"5[0-9]{2}\"\n| keep app_service\n[$__range])) or vector(0)",
+                        "queryType": "instant"
+                      }
+                    }
+                  }
+                }
+              ],
+              "transformations": [],
+              "queryOptions": {
+                "maxDataPoints": 360
+              }
+            }
+          },
+          "vizConfig": {
+            "kind": "VizConfig",
+            "group": "stat",
+            "version": "13.0.0",
+            "spec": {
+              "options": {
+                "orientation": "auto",
+                "textMode": "value",
+                "colorMode": "value",
+                "graphMode": "none",
+                "justifyMode": "center",
+                "reduceOptions": {
+                  "calcs": [
+                    "lastNotNull"
+                  ],
+                  "values": false
+                }
+              },
+              "fieldConfig": {
+                "defaults": {
+                  "unit": "short",
+                  "noValue": "—",
+                  "color": {
+                    "mode": "thresholds"
+                  },
+                  "thresholds": {
+                    "mode": "absolute",
+                    "steps": [
+                      {
+                        "color": "green",
+                        "value": null
+                      },
+                      {
+                        "color": "orange",
+                        "value": 6
+                      },
+                      {
+                        "color": "red",
+                        "value": 11
+                      }
+                    ]
+                  }
+                },
+                "overrides": []
+              }
+            }
+          }
+        }
+      },
+      "kpi-payment": {
+        "kind": "Panel",
+        "spec": {
+          "id": 3,
+          "title": "订单支付成功率",
+          "description": "按支付结果统计，回执重放不重复计数。",
+          "links": [],
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "A",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "((sum (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]order[.]event\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", action=\"action\", provider=\"provider\", outcome=\"outcome\", error_code=\"error_code\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]order[.]event\" | action=\"paid\" | outcome=\"success\"\n| keep app_service\n[$__range]))) or (vector(0))) / (sum (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]order[.]event\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", action=\"action\", provider=\"provider\", outcome=\"outcome\", error_code=\"error_code\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]order[.]event\" | action=\"paid\"\n| keep app_service\n[$__range])))",
+                        "queryType": "instant"
+                      }
+                    }
+                  }
+                }
+              ],
+              "transformations": [],
+              "queryOptions": {
+                "maxDataPoints": 360
+              }
+            }
+          },
+          "vizConfig": {
+            "kind": "VizConfig",
+            "group": "stat",
+            "version": "13.0.0",
+            "spec": {
+              "options": {
+                "orientation": "auto",
+                "textMode": "value",
+                "colorMode": "value",
+                "graphMode": "none",
+                "justifyMode": "center",
+                "reduceOptions": {
+                  "calcs": [
+                    "lastNotNull"
+                  ],
+                  "values": false
+                }
+              },
+              "fieldConfig": {
+                "defaults": {
+                  "unit": "percentunit",
+                  "noValue": "—",
+                  "color": {
+                    "mode": "thresholds"
+                  },
+                  "thresholds": {
+                    "mode": "absolute",
+                    "steps": [
+                      {
+                        "color": "red",
+                        "value": null
+                      },
+                      {
+                        "color": "orange",
+                        "value": 0.95
+                      },
+                      {
+                        "color": "green",
+                        "value": 0.99
+                      }
+                    ]
+                  }
+                },
+                "overrides": []
+              }
+            }
+          }
+        }
+      },
+      "kpi-auth": {
+        "kind": "Panel",
+        "spec": {
+          "id": 4,
+          "title": "Auth 鉴权依赖 P95",
+          "description": "仅统计用户主体鉴权。",
+          "links": [],
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "A",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "quantile_over_time(0.95,\n{service_name=~\".+\"} |~ \"billing[.]upstream[.]request\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", upstream=\"upstream\", action=\"action\", status=\"status\", outcome=\"outcome\", error_code=\"error_code\", duration_ms=\"duration_ms\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]upstream[.]request\" | action=\"authorize_user\"\n| keep upstream, duration_ms\n| unwrap duration_ms | __error__=\"\"\n[$__range]) by (upstream)",
+                        "queryType": "instant"
+                      }
+                    }
+                  }
+                }
+              ],
+              "transformations": [],
+              "queryOptions": {
+                "maxDataPoints": 360
+              }
+            }
+          },
+          "vizConfig": {
+            "kind": "VizConfig",
+            "group": "stat",
+            "version": "13.0.0",
+            "spec": {
+              "options": {
+                "orientation": "auto",
+                "textMode": "value",
+                "colorMode": "value",
+                "graphMode": "none",
+                "justifyMode": "center",
+                "reduceOptions": {
+                  "calcs": [
+                    "lastNotNull"
+                  ],
+                  "values": false
+                }
+              },
+              "fieldConfig": {
+                "defaults": {
+                  "unit": "ms",
+                  "noValue": "—",
+                  "color": {
+                    "mode": "thresholds"
+                  },
+                  "thresholds": {
+                    "mode": "absolute",
+                    "steps": [
+                      {
+                        "color": "green",
+                        "value": null
+                      },
+                      {
+                        "color": "orange",
+                        "value": 750
+                      },
+                      {
+                        "color": "red",
+                        "value": 2000
+                      }
+                    ]
+                  }
+                },
+                "overrides": []
+              }
+            }
+          }
+        }
+      },
+      "kpi-maintenance": {
+        "kind": "Panel",
+        "spec": {
+          "id": 5,
+          "title": "Cron 维护最长耗时",
+          "description": "近两小时最长一次运行耗时。",
+          "links": [],
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "A",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "max_over_time(\n{service_name=~\".+\"} |~ \"billing[.]maintenance\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", duration_ms=\"duration_ms\", budget_exhausted=\"budget_exhausted\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]maintenance\"\n| keep duration_ms | unwrap duration_ms | __error__=\"\" [2h])",
+                        "queryType": "instant"
+                      }
+                    }
+                  }
+                }
+              ],
+              "transformations": [],
+              "queryOptions": {
+                "maxDataPoints": 360
+              }
+            }
+          },
+          "vizConfig": {
+            "kind": "VizConfig",
+            "group": "stat",
+            "version": "13.0.0",
+            "spec": {
+              "options": {
+                "orientation": "auto",
+                "textMode": "value",
+                "colorMode": "value",
+                "graphMode": "none",
+                "justifyMode": "center",
+                "reduceOptions": {
+                  "calcs": [
+                    "lastNotNull"
+                  ],
+                  "values": false
+                }
+              },
+              "fieldConfig": {
+                "defaults": {
+                  "unit": "ms",
+                  "noValue": "—",
+                  "color": {
+                    "mode": "thresholds"
+                  },
+                  "thresholds": {
+                    "mode": "absolute",
+                    "steps": [
+                      {
+                        "color": "green",
+                        "value": null
+                      },
+                      {
+                        "color": "orange",
+                        "value": 6000
+                      },
+                      {
+                        "color": "red",
+                        "value": 8000
+                      }
+                    ]
+                  }
+                },
+                "overrides": []
+              }
+            }
+          }
+        }
+      },
+      "b1": {
+        "kind": "Panel",
+        "spec": {
+          "id": 6,
+          "title": "订单全生命周期与支付成功率",
+          "description": "按已提交的订单状态计数。右轴显示支付成功率。",
+          "links": [],
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "A",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "sum by (action) (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]order[.]event\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", action=\"action\", provider=\"provider\", outcome=\"outcome\", error_code=\"error_code\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]order[.]event\" | outcome=\"success\"\n| keep action\n[$__auto]))",
+                        "legendFormat": "{{action}}",
+                        "queryType": "range"
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "B",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "((sum (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]order[.]event\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", action=\"action\", provider=\"provider\", outcome=\"outcome\", error_code=\"error_code\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]order[.]event\" | action=\"paid\" | outcome=\"success\"\n| keep app_service\n[$__auto]))) or (vector(0))) / (sum (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]order[.]event\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", action=\"action\", provider=\"provider\", outcome=\"outcome\", error_code=\"error_code\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]order[.]event\" | action=\"paid\"\n| keep app_service\n[$__auto])))",
+                        "legendFormat": "支付成功率",
+                        "queryType": "range"
+                      }
+                    }
+                  }
+                }
+              ],
+              "transformations": [],
+              "queryOptions": {
+                "maxDataPoints": 360
+              }
+            }
+          },
+          "vizConfig": {
+            "kind": "VizConfig",
+            "group": "timeseries",
+            "version": "13.0.0",
+            "spec": {
+              "options": {
+                "legend": {
+                  "displayMode": "list",
+                  "placement": "bottom",
+                  "showLegend": true,
+                  "calcs": []
+                },
+                "tooltip": {
+                  "mode": "multi",
+                  "sort": "desc"
+                }
+              },
+              "fieldConfig": {
+                "defaults": {
+                  "noValue": "—",
+                  "color": {
+                    "mode": "palette-classic"
+                  },
+                  "custom": {
+                    "drawStyle": "line",
+                    "lineInterpolation": "linear",
+                    "lineWidth": 2,
+                    "fillOpacity": 12,
+                    "showPoints": "never",
+                    "spanNulls": false
+                  }
+                },
+                "overrides": [
+                  {
+                    "matcher": {
+                      "id": "byName",
+                      "options": "支付成功率"
+                    },
+                    "properties": [
+                      {
+                        "id": "unit",
+                        "value": "percentunit"
+                      },
+                      {
+                        "id": "custom.axisPlacement",
+                        "value": "right"
+                      },
+                      {
+                        "id": "max",
+                        "value": 1
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "b2": {
+        "kind": "Panel",
+        "spec": {
+          "id": 7,
+          "title": "订单与退款失败原因",
+          "description": "按动作及错误码统计前十。",
+          "links": [],
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "A",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "topk(10, sum by (category) (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]order[.]event\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", action=\"action\", provider=\"provider\", outcome=\"outcome\", error_code=\"error_code\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]order[.]event\" | outcome=\"failed\"\n| label_format category=`{{ .action }} · {{ .error_code }}`\n| keep category\n[$__range])))",
+                        "queryType": "instant"
+                      }
+                    }
+                  }
+                }
+              ],
+              "transformations": [
+                {
+                  "kind": "Transformation",
+                  "group": "filterFieldsByName",
+                  "spec": {
+                    "options": {
+                      "exclude": {
+                        "names": [
+                          "Time"
+                        ]
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "Transformation",
+                  "group": "rowsToFields",
+                  "spec": {
+                    "options": {
+                      "mappings": [
+                        {
+                          "fieldName": "category",
+                          "handlerKey": "field.name"
+                        }
+                      ]
+                    }
+                  }
+                }
+              ],
+              "queryOptions": {
+                "maxDataPoints": 360
+              }
+            }
+          },
+          "vizConfig": {
+            "kind": "VizConfig",
+            "group": "bargauge",
+            "version": "13.0.0",
+            "spec": {
+              "options": {
+                "orientation": "horizontal",
+                "displayMode": "basic",
+                "textMode": "value_and_name",
+                "namePlacement": "left",
+                "showUnfilled": true,
+                "reduceOptions": {
+                  "calcs": [
+                    "lastNotNull"
+                  ],
+                  "values": false
+                }
+              },
+              "fieldConfig": {
+                "defaults": {
+                  "displayName": "${__field.name}",
+                  "noValue": "—",
+                  "color": {
+                    "mode": "palette-classic"
+                  }
+                },
+                "overrides": []
+              }
+            }
+          }
+        }
+      },
+      "b3": {
+        "kind": "Panel",
+        "spec": {
+          "id": 8,
+          "title": "Credits 变更次数与额度",
+          "description": "分别统计已提交变更的次数与非负额度。",
+          "links": [],
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "A",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "sum by (action) (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]credit[.]event\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", action=\"action\", outcome=\"outcome\", error_code=\"error_code\", amount=\"amount\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]credit[.]event\" | outcome=\"success\"\n| keep action\n[$__auto]))",
+                        "legendFormat": "{{action}} · 次数",
+                        "queryType": "range"
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "B",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "sum by (action) (sum_over_time(\n{service_name=~\".+\"} |~ \"billing[.]credit[.]event\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", action=\"action\", outcome=\"outcome\", error_code=\"error_code\", amount=\"amount\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]credit[.]event\" | outcome=\"success\"\n| keep action, amount | unwrap amount | __error__=\"\" [$__auto]))",
+                        "legendFormat": "{{action}} · 额度",
+                        "queryType": "range"
+                      }
+                    }
+                  }
+                }
+              ],
+              "transformations": [],
+              "queryOptions": {
+                "maxDataPoints": 360
+              }
+            }
+          },
+          "vizConfig": {
+            "kind": "VizConfig",
+            "group": "timeseries",
+            "version": "13.0.0",
+            "spec": {
+              "options": {
+                "legend": {
+                  "displayMode": "list",
+                  "placement": "bottom",
+                  "showLegend": true,
+                  "calcs": []
+                },
+                "tooltip": {
+                  "mode": "multi",
+                  "sort": "desc"
+                }
+              },
+              "fieldConfig": {
+                "defaults": {
+                  "noValue": "—",
+                  "color": {
+                    "mode": "palette-classic"
+                  },
+                  "custom": {
+                    "drawStyle": "line",
+                    "lineInterpolation": "linear",
+                    "lineWidth": 2,
+                    "fillOpacity": 12,
+                    "showPoints": "never",
+                    "spanNulls": false
+                  }
+                },
+                "overrides": [
+                  {
+                    "matcher": {
+                      "id": "byRegexp",
+                      "options": "/额度$/"
+                    },
+                    "properties": [
+                      {
+                        "id": "custom.axisPlacement",
+                        "value": "right"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "b4": {
+        "kind": "Panel",
+        "spec": {
+          "id": 9,
+          "title": "Credits 预占超时与周期过期",
+          "description": "显示已生效超时及过期次数。",
+          "links": [],
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "A",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "sum by (action) (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]credit[.]event\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", action=\"action\", outcome=\"outcome\", error_code=\"error_code\", amount=\"amount\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]credit[.]event\" | outcome=\"success\" | action=~\"hold_timeout|expire\"\n| keep action\n[$__auto]))",
+                        "legendFormat": "{{action}}",
+                        "queryType": "range"
+                      }
+                    }
+                  }
+                }
+              ],
+              "transformations": [],
+              "queryOptions": {
+                "maxDataPoints": 360
+              }
+            }
+          },
+          "vizConfig": {
+            "kind": "VizConfig",
+            "group": "timeseries",
+            "version": "13.0.0",
+            "spec": {
+              "options": {
+                "legend": {
+                  "displayMode": "list",
+                  "placement": "bottom",
+                  "showLegend": true,
+                  "calcs": []
+                },
+                "tooltip": {
+                  "mode": "multi",
+                  "sort": "desc"
+                }
+              },
+              "fieldConfig": {
+                "defaults": {
+                  "noValue": "—",
+                  "color": {
+                    "mode": "palette-classic"
+                  },
+                  "custom": {
+                    "drawStyle": "line",
+                    "lineInterpolation": "linear",
+                    "lineWidth": 2,
+                    "fillOpacity": 12,
+                    "showPoints": "never",
+                    "spanNulls": false
+                  }
+                },
+                "overrides": []
+              }
+            }
+          }
+        }
+      },
+      "b5": {
+        "kind": "Panel",
+        "spec": {
+          "id": 10,
+          "title": "权益校验通过率与拒绝原因、Webhook 接收状态",
+          "description": "右轴显示权益校验通过率。",
+          "links": [],
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "A",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "((sum (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]entitlement[.]checked\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", allowed=\"allowed\", reason=\"reason\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]entitlement[.]checked\" | allowed=\"true\"\n| keep app_service\n[$__auto]))) or (vector(0))) / (sum (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]entitlement[.]checked\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", allowed=\"allowed\", reason=\"reason\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]entitlement[.]checked\"\n| keep app_service\n[$__auto])))",
+                        "legendFormat": "权益校验通过率",
+                        "queryType": "range"
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "B",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "sum by (reason) (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]entitlement[.]checked\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", allowed=\"allowed\", reason=\"reason\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]entitlement[.]checked\" | allowed=\"false\"\n| keep reason\n[$__auto]))",
+                        "legendFormat": "拒绝 · {{reason}}",
+                        "queryType": "range"
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "C",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "sum by (provider, outcome) (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]webhook[.]event\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", provider=\"provider\", outcome=\"outcome\", error_code=\"error_code\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]webhook[.]event\"\n| keep provider, outcome\n[$__auto]))",
+                        "legendFormat": "Webhook · {{provider}} · {{outcome}}",
+                        "queryType": "range"
+                      }
+                    }
+                  }
+                }
+              ],
+              "transformations": [],
+              "queryOptions": {
+                "maxDataPoints": 360
+              }
+            }
+          },
+          "vizConfig": {
+            "kind": "VizConfig",
+            "group": "timeseries",
+            "version": "13.0.0",
+            "spec": {
+              "options": {
+                "legend": {
+                  "displayMode": "list",
+                  "placement": "bottom",
+                  "showLegend": true,
+                  "calcs": []
+                },
+                "tooltip": {
+                  "mode": "multi",
+                  "sort": "desc"
+                }
+              },
+              "fieldConfig": {
+                "defaults": {
+                  "noValue": "—",
+                  "color": {
+                    "mode": "palette-classic"
+                  },
+                  "custom": {
+                    "drawStyle": "line",
+                    "lineInterpolation": "linear",
+                    "lineWidth": 2,
+                    "fillOpacity": 12,
+                    "showPoints": "never",
+                    "spanNulls": false
+                  }
+                },
+                "overrides": [
+                  {
+                    "matcher": {
+                      "id": "byName",
+                      "options": "权益校验通过率"
+                    },
+                    "properties": [
+                      {
+                        "id": "unit",
+                        "value": "percentunit"
+                      },
+                      {
+                        "id": "custom.axisPlacement",
+                        "value": "right"
+                      },
+                      {
+                        "id": "max",
+                        "value": 1
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "k1": {
+        "kind": "Panel",
+        "spec": {
+          "id": 11,
+          "title": "核心 API QPS 与 5xx 趋势",
+          "description": "按五分钟窗口计算，排除探针。",
+          "links": [],
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "A",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "sum (rate(\n{service_name=~\".+\"} |~ \"billing[.]http[.]request\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", method=\"method\", route=\"route\", status=\"status\", error_code=\"error_code\", duration_ms=\"duration_ms\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]http[.]request\"\n| route!~\"/api/v1/(health|readiness)\"\n| keep app_service\n[5m]))",
+                        "legendFormat": "请求 QPS",
+                        "queryType": "range"
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "B",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "sum (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]http[.]request\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", method=\"method\", route=\"route\", status=\"status\", error_code=\"error_code\", duration_ms=\"duration_ms\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]http[.]request\"\n| route!~\"/api/v1/(health|readiness)\" | status=~\"5[0-9]{2}\"\n| keep app_service\n[5m])) or vector(0)",
+                        "legendFormat": "5xx 错误数",
+                        "queryType": "range"
+                      }
+                    }
+                  }
+                }
+              ],
+              "transformations": [],
+              "queryOptions": {
+                "maxDataPoints": 360
+              }
+            }
+          },
+          "vizConfig": {
+            "kind": "VizConfig",
+            "group": "timeseries",
+            "version": "13.0.0",
+            "spec": {
+              "options": {
+                "legend": {
+                  "displayMode": "list",
+                  "placement": "bottom",
+                  "showLegend": true,
+                  "calcs": []
+                },
+                "tooltip": {
+                  "mode": "multi",
+                  "sort": "desc"
+                }
+              },
+              "fieldConfig": {
+                "defaults": {
+                  "unit": "reqps",
+                  "noValue": "—",
+                  "color": {
+                    "mode": "palette-classic"
+                  },
+                  "custom": {
+                    "drawStyle": "line",
+                    "lineInterpolation": "linear",
+                    "lineWidth": 2,
+                    "fillOpacity": 12,
+                    "showPoints": "never",
+                    "spanNulls": false
+                  }
+                },
+                "overrides": [
+                  {
+                    "matcher": {
+                      "id": "byName",
+                      "options": "5xx 错误数"
+                    },
+                    "properties": [
+                      {
+                        "id": "unit",
+                        "value": "short"
+                      },
+                      {
+                        "id": "custom.axisPlacement",
+                        "value": "right"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "k2": {
+        "kind": "Panel",
+        "spec": {
+          "id": 12,
+          "title": "关键路由延迟（P50 / P95）",
+          "description": "按方法及归一化路由显示最慢的十组。",
+          "links": [],
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "A",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "topk(10, quantile_over_time(0.5,\n{service_name=~\".+\"} |~ \"billing[.]http[.]request\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", method=\"method\", route=\"route\", status=\"status\", error_code=\"error_code\", duration_ms=\"duration_ms\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]http[.]request\"\n| route!~\"/api/v1/(health|readiness)\"\n| label_format category=`{{ .method }} {{ .route }} · P50`\n| keep category, duration_ms\n| unwrap duration_ms | __error__=\"\"\n[$__range]) by (category))",
+                        "queryType": "instant"
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "B",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "topk(10, quantile_over_time(0.95,\n{service_name=~\".+\"} |~ \"billing[.]http[.]request\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", method=\"method\", route=\"route\", status=\"status\", error_code=\"error_code\", duration_ms=\"duration_ms\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]http[.]request\"\n| route!~\"/api/v1/(health|readiness)\"\n| label_format category=`{{ .method }} {{ .route }} · P95`\n| keep category, duration_ms\n| unwrap duration_ms | __error__=\"\"\n[$__range]) by (category))",
+                        "queryType": "instant"
+                      }
+                    }
+                  }
+                }
+              ],
+              "transformations": [
+                {
+                  "kind": "Transformation",
+                  "group": "filterFieldsByName",
+                  "spec": {
+                    "options": {
+                      "exclude": {
+                        "names": [
+                          "Time"
+                        ]
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "Transformation",
+                  "group": "rowsToFields",
+                  "spec": {
+                    "options": {
+                      "mappings": [
+                        {
+                          "fieldName": "category",
+                          "handlerKey": "field.name"
+                        }
+                      ]
+                    }
+                  }
+                }
+              ],
+              "queryOptions": {
+                "maxDataPoints": 360
+              }
+            }
+          },
+          "vizConfig": {
+            "kind": "VizConfig",
+            "group": "bargauge",
+            "version": "13.0.0",
+            "spec": {
+              "options": {
+                "orientation": "horizontal",
+                "displayMode": "basic",
+                "textMode": "value_and_name",
+                "namePlacement": "left",
+                "showUnfilled": true,
+                "reduceOptions": {
+                  "calcs": [
+                    "lastNotNull"
+                  ],
+                  "values": false
+                }
+              },
+              "fieldConfig": {
+                "defaults": {
+                  "unit": "ms",
+                  "displayName": "${__field.name}",
+                  "noValue": "—",
+                  "color": {
+                    "mode": "palette-classic"
+                  }
+                },
+                "overrides": []
+              }
+            }
+          }
+        }
+      },
+      "k3": {
+        "kind": "Panel",
+        "spec": {
+          "id": 13,
+          "title": "Auth 上游鉴权依赖健康矩阵",
+          "description": "按鉴权操作查看请求量、成功率、延迟及失败原因。",
+          "links": [],
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "A",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "sum by (action) (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]upstream[.]request\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", upstream=\"upstream\", action=\"action\", status=\"status\", outcome=\"outcome\", error_code=\"error_code\", duration_ms=\"duration_ms\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]upstream[.]request\"\n| keep action\n[$__range]))",
+                        "legendFormat": "请求量",
+                        "queryType": "instant"
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "B",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "((sum by (action) (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]upstream[.]request\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", upstream=\"upstream\", action=\"action\", status=\"status\", outcome=\"outcome\", error_code=\"error_code\", duration_ms=\"duration_ms\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]upstream[.]request\" | outcome=\"success\"\n| keep action\n[$__range]))) or (0 * (sum by (action) (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]upstream[.]request\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", upstream=\"upstream\", action=\"action\", status=\"status\", outcome=\"outcome\", error_code=\"error_code\", duration_ms=\"duration_ms\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]upstream[.]request\"\n| keep action\n[$__range]))))) / (sum by (action) (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]upstream[.]request\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", upstream=\"upstream\", action=\"action\", status=\"status\", outcome=\"outcome\", error_code=\"error_code\", duration_ms=\"duration_ms\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]upstream[.]request\"\n| keep action\n[$__range])))",
+                        "legendFormat": "成功率",
+                        "queryType": "instant"
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "C",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "quantile_over_time(0.95,\n{service_name=~\".+\"} |~ \"billing[.]upstream[.]request\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", upstream=\"upstream\", action=\"action\", status=\"status\", outcome=\"outcome\", error_code=\"error_code\", duration_ms=\"duration_ms\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]upstream[.]request\"\n| keep action, duration_ms\n| unwrap duration_ms | __error__=\"\"\n[$__range]) by (action)",
+                        "legendFormat": "P95",
+                        "queryType": "instant"
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "D",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "sum by (action, error_code) (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]upstream[.]request\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", upstream=\"upstream\", action=\"action\", status=\"status\", outcome=\"outcome\", error_code=\"error_code\", duration_ms=\"duration_ms\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]upstream[.]request\" | outcome=\"failed\"\n| keep action, error_code\n[$__range]))",
+                        "legendFormat": "失败数",
+                        "queryType": "instant"
+                      }
+                    }
+                  }
+                }
+              ],
+              "transformations": [
+                {
+                  "kind": "Transformation",
+                  "group": "labelsToFields",
+                  "spec": {
+                    "options": {
+                      "mode": "columns"
+                    }
+                  }
+                },
+                {
+                  "kind": "Transformation",
+                  "group": "merge",
+                  "spec": {
+                    "options": {}
+                  }
+                },
+                {
+                  "kind": "Transformation",
+                  "group": "organize",
+                  "spec": {
+                    "options": {
+                      "excludeByName": {
+                        "Time": true
+                      },
+                      "indexByName": {
+                        "action": 0,
+                        "Value #A": 1,
+                        "Value #B": 2,
+                        "Value #C": 3,
+                        "Value #D": 4,
+                        "error_code": 5
+                      },
+                      "renameByName": {
+                        "action": "鉴权操作",
+                        "Value #A": "请求量",
+                        "Value #B": "成功率",
+                        "Value #C": "P95",
+                        "Value #D": "失败数",
+                        "error_code": "失败原因"
+                      }
+                    }
+                  }
+                }
+              ],
+              "queryOptions": {
+                "maxDataPoints": 360
+              }
+            }
+          },
+          "vizConfig": {
+            "kind": "VizConfig",
+            "group": "table",
+            "version": "13.0.0",
+            "spec": {
+              "options": {
+                "showHeader": true,
+                "cellHeight": "sm"
+              },
+              "fieldConfig": {
+                "defaults": {
+                  "noValue": "—",
+                  "color": {
+                    "mode": "palette-classic"
+                  }
+                },
+                "overrides": [
+                  {
+                    "matcher": {
+                      "id": "byName",
+                      "options": "成功率"
+                    },
+                    "properties": [
+                      {
+                        "id": "unit",
+                        "value": "percentunit"
+                      }
+                    ]
+                  },
+                  {
+                    "matcher": {
+                      "id": "byName",
+                      "options": "P95"
+                    },
+                    "properties": [
+                      {
+                        "id": "unit",
+                        "value": "ms"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "k4": {
+        "kind": "Panel",
+        "spec": {
+          "id": 14,
+          "title": "Top 10 4xx / 5xx 错误码",
+          "description": "包括失败的探针。",
+          "links": [],
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "A",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "topk(10, sum by (category) (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]http[.]request\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", method=\"method\", route=\"route\", status=\"status\", error_code=\"error_code\", duration_ms=\"duration_ms\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]http[.]request\" | status=~\"[45][0-9]{2}\"\n| label_format category=`{{ .status }} · {{ .error_code }}`\n| keep category\n[$__range])))",
+                        "queryType": "instant"
+                      }
+                    }
+                  }
+                }
+              ],
+              "transformations": [
+                {
+                  "kind": "Transformation",
+                  "group": "filterFieldsByName",
+                  "spec": {
+                    "options": {
+                      "exclude": {
+                        "names": [
+                          "Time"
+                        ]
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "Transformation",
+                  "group": "rowsToFields",
+                  "spec": {
+                    "options": {
+                      "mappings": [
+                        {
+                          "fieldName": "category",
+                          "handlerKey": "field.name"
+                        }
+                      ]
+                    }
+                  }
+                }
+              ],
+              "queryOptions": {
+                "maxDataPoints": 360
+              }
+            }
+          },
+          "vizConfig": {
+            "kind": "VizConfig",
+            "group": "bargauge",
+            "version": "13.0.0",
+            "spec": {
+              "options": {
+                "orientation": "horizontal",
+                "displayMode": "basic",
+                "textMode": "value_and_name",
+                "namePlacement": "left",
+                "showUnfilled": true,
+                "reduceOptions": {
+                  "calcs": [
+                    "lastNotNull"
+                  ],
+                  "values": false
+                }
+              },
+              "fieldConfig": {
+                "defaults": {
+                  "displayName": "${__field.name}",
+                  "noValue": "—",
+                  "color": {
+                    "mode": "palette-classic"
+                  }
+                },
+                "overrides": []
+              }
+            }
+          }
+        }
+      },
+      "k5": {
+        "kind": "Panel",
+        "spec": {
+          "id": 15,
+          "title": "Cron 维护耗时、处理量与失败数",
+          "description": "耗时红线为 8 秒。处理量和失败数取最近一小时。",
+          "links": [],
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "A",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "max_over_time(\n{service_name=~\".+\"} |~ \"billing[.]maintenance\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", duration_ms=\"duration_ms\", budget_exhausted=\"budget_exhausted\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]maintenance\"\n| keep duration_ms | unwrap duration_ms | __error__=\"\" [10m])",
+                        "legendFormat": "维护耗时",
+                        "queryType": "range"
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "B",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "sum(sum_over_time(\n{service_name=~\".+\"} |~ \"billing[.]maintenance\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", duration_ms=\"duration_ms\", expire_processed=\"expire.processed\", sync_processed=\"sync.processed\", purge_processed=\"purge.processed\", budget_exhausted=\"budget_exhausted\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]maintenance\"\n| keep expire_processed | unwrap expire_processed | __error__=\"\" [1h]))",
+                        "legendFormat": "expire · 处理数",
+                        "queryType": "range"
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "C",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "sum(sum_over_time(\n{service_name=~\".+\"} |~ \"billing[.]maintenance\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", duration_ms=\"duration_ms\", expire_processed=\"expire.processed\", sync_processed=\"sync.processed\", purge_processed=\"purge.processed\", budget_exhausted=\"budget_exhausted\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]maintenance\"\n| keep sync_processed | unwrap sync_processed | __error__=\"\" [1h]))",
+                        "legendFormat": "sync · 处理数",
+                        "queryType": "range"
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "D",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "sum(sum_over_time(\n{service_name=~\".+\"} |~ \"billing[.]maintenance\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", duration_ms=\"duration_ms\", expire_processed=\"expire.processed\", sync_processed=\"sync.processed\", purge_processed=\"purge.processed\", budget_exhausted=\"budget_exhausted\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]maintenance\"\n| keep purge_processed | unwrap purge_processed | __error__=\"\" [1h]))",
+                        "legendFormat": "purge · 处理数",
+                        "queryType": "range"
+                      }
+                    }
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "E",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "sum by (task) (count_over_time(\n{service_name=~\".+\"} |~ \"billing[.]maintenance[.]failure\"\n| cloudflare_script_name=~\"molis-billing-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", task=\"task\", code=\"code\"\n| __error__=\"\" | app_service=~\"molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| app_event=~\"billing[.]maintenance[.]failure\"\n| keep task\n[1h]))",
+                        "legendFormat": "{{task}} · 失败数",
+                        "queryType": "range"
+                      }
+                    }
+                  }
+                }
+              ],
+              "transformations": [],
+              "queryOptions": {
+                "maxDataPoints": 360
+              }
+            }
+          },
+          "vizConfig": {
+            "kind": "VizConfig",
+            "group": "timeseries",
+            "version": "13.0.0",
+            "spec": {
+              "options": {
+                "legend": {
+                  "displayMode": "list",
+                  "placement": "bottom",
+                  "showLegend": true,
+                  "calcs": []
+                },
+                "tooltip": {
+                  "mode": "multi",
+                  "sort": "desc"
+                }
+              },
+              "fieldConfig": {
+                "defaults": {
+                  "unit": "ms",
+                  "noValue": "—",
+                  "color": {
+                    "mode": "thresholds"
+                  },
+                  "custom": {
+                    "drawStyle": "line",
+                    "lineInterpolation": "linear",
+                    "lineWidth": 2,
+                    "fillOpacity": 12,
+                    "showPoints": "never",
+                    "spanNulls": false
+                  },
+                  "thresholds": {
+                    "mode": "absolute",
+                    "steps": [
+                      {
+                        "color": "green",
+                        "value": null
+                      },
+                      {
+                        "color": "red",
+                        "value": 8000
+                      }
+                    ]
+                  }
+                },
+                "overrides": [
+                  {
+                    "matcher": {
+                      "id": "byName",
+                      "options": "维护耗时"
+                    },
+                    "properties": [
+                      {
+                        "id": "custom.thresholdsStyle",
+                        "value": {
+                          "mode": "line"
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "matcher": {
+                      "id": "byRegexp",
+                      "options": "/数$/"
+                    },
+                    "properties": [
+                      {
+                        "id": "unit",
+                        "value": "short"
+                      },
+                      {
+                        "id": "custom.axisPlacement",
+                        "value": "right"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "k6": {
+        "kind": "Panel",
+        "spec": {
+          "id": 16,
+          "title": "X-Request-Id 跨 Billing ↔ Auth 串联日志排障",
+          "description": "填入完整 X-Request-Id，以时间排序查看当前环境两项服务实际记录的事件。",
+          "links": [],
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "refId": "A",
+                    "hidden": false,
+                    "query": {
+                      "kind": "DataQuery",
+                      "group": "loki",
+                      "version": "v0",
+                      "datasource": {
+                        "name": "${datasource}"
+                      },
+                      "spec": {
+                        "editorMode": "code",
+                        "expr": "{service_name=~\".+\"} |= ${request_id:doublequote}\n| cloudflare_script_name=~\"molis-(auth|billing)-(production|test)\"\n| json cf_message=\"message\"\n| line_format `{{ .cf_message | default (__line__) }}`\n| drop cf_message\n| json app_service=\"service\", app_env=\"env\", app_event=\"event\", app_schema=\"schema\", request_id=\"request_id\"\n| __error__=\"\" | app_service=~\"molis-auth|molis-billing\" | app_env=\"${env:raw}\" | app_schema=\"1\"\n| request_id=~\".+\" | request_id=${request_id:doublequote}",
+                        "queryType": "range",
+                        "maxLines": 200
+                      }
+                    }
+                  }
+                }
+              ],
+              "transformations": [],
+              "queryOptions": {
+                "maxDataPoints": 360
+              }
+            }
+          },
+          "vizConfig": {
+            "kind": "VizConfig",
+            "group": "logs",
+            "version": "13.0.0",
+            "spec": {
+              "options": {
+                "showTime": true,
+                "showLabels": false,
+                "showCommonLabels": false,
+                "wrapLogMessage": true,
+                "enableLogDetails": true,
+                "sortOrder": "Ascending",
+                "dedupStrategy": "none",
+                "prettifyLogMessage": true
+              },
+              "fieldConfig": {
+                "defaults": {
+                  "noValue": "—",
+                  "color": {
+                    "mode": "palette-classic"
+                  }
+                },
+                "overrides": []
+              }
+            }
+          }
+        }
+      }
+    },
+    "layout": {
+      "kind": "RowsLayout",
+      "spec": {
+        "rows": [
+          {
+            "kind": "RowsLayoutRow",
+            "spec": {
+              "hideHeader": true,
+              "collapse": false,
+              "layout": {
+                "kind": "GridLayout",
+                "spec": {
+                  "items": [
+                    {
+                      "kind": "GridLayoutItem",
+                      "spec": {
+                        "x": 0,
+                        "y": 0,
+                        "width": 5,
+                        "height": 4,
+                        "element": {
+                          "kind": "ElementReference",
+                          "name": "kpi-availability"
+                        }
+                      }
+                    },
+                    {
+                      "kind": "GridLayoutItem",
+                      "spec": {
+                        "x": 5,
+                        "y": 0,
+                        "width": 5,
+                        "height": 4,
+                        "element": {
+                          "kind": "ElementReference",
+                          "name": "kpi-errors"
+                        }
+                      }
+                    },
+                    {
+                      "kind": "GridLayoutItem",
+                      "spec": {
+                        "x": 10,
+                        "y": 0,
+                        "width": 5,
+                        "height": 4,
+                        "element": {
+                          "kind": "ElementReference",
+                          "name": "kpi-payment"
+                        }
+                      }
+                    },
+                    {
+                      "kind": "GridLayoutItem",
+                      "spec": {
+                        "x": 15,
+                        "y": 0,
+                        "width": 5,
+                        "height": 4,
+                        "element": {
+                          "kind": "ElementReference",
+                          "name": "kpi-auth"
+                        }
+                      }
+                    },
+                    {
+                      "kind": "GridLayoutItem",
+                      "spec": {
+                        "x": 20,
+                        "y": 0,
+                        "width": 4,
+                        "height": 4,
+                        "element": {
+                          "kind": "ElementReference",
+                          "name": "kpi-maintenance"
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "kind": "RowsLayoutRow",
+            "spec": {
+              "hideHeader": true,
+              "collapse": false,
+              "layout": {
+                "kind": "TabsLayout",
+                "spec": {
+                  "tabs": [
+                    {
+                      "kind": "TabsLayoutTab",
+                      "spec": {
+                        "title": "业务指标",
+                        "layout": {
+                          "kind": "GridLayout",
+                          "spec": {
+                            "items": [
+                              {
+                                "kind": "GridLayoutItem",
+                                "spec": {
+                                  "x": 0,
+                                  "y": 0,
+                                  "width": 14,
+                                  "height": 9,
+                                  "element": {
+                                    "kind": "ElementReference",
+                                    "name": "b1"
+                                  }
+                                }
+                              },
+                              {
+                                "kind": "GridLayoutItem",
+                                "spec": {
+                                  "x": 14,
+                                  "y": 0,
+                                  "width": 10,
+                                  "height": 9,
+                                  "element": {
+                                    "kind": "ElementReference",
+                                    "name": "b2"
+                                  }
+                                }
+                              },
+                              {
+                                "kind": "GridLayoutItem",
+                                "spec": {
+                                  "x": 0,
+                                  "y": 9,
+                                  "width": 14,
+                                  "height": 10,
+                                  "element": {
+                                    "kind": "ElementReference",
+                                    "name": "b3"
+                                  }
+                                }
+                              },
+                              {
+                                "kind": "GridLayoutItem",
+                                "spec": {
+                                  "x": 14,
+                                  "y": 9,
+                                  "width": 10,
+                                  "height": 10,
+                                  "element": {
+                                    "kind": "ElementReference",
+                                    "name": "b4"
+                                  }
+                                }
+                              },
+                              {
+                                "kind": "GridLayoutItem",
+                                "spec": {
+                                  "x": 0,
+                                  "y": 19,
+                                  "width": 24,
+                                  "height": 9,
+                                  "element": {
+                                    "kind": "ElementReference",
+                                    "name": "b5"
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "kind": "TabsLayoutTab",
+                      "spec": {
+                        "title": "后端指标",
+                        "layout": {
+                          "kind": "RowsLayout",
+                          "spec": {
+                            "rows": [
+                              {
+                                "kind": "RowsLayoutRow",
+                                "spec": {
+                                  "hideHeader": true,
+                                  "collapse": false,
+                                  "layout": {
+                                    "kind": "GridLayout",
+                                    "spec": {
+                                      "items": [
+                                        {
+                                          "kind": "GridLayoutItem",
+                                          "spec": {
+                                            "x": 0,
+                                            "y": 0,
+                                            "width": 14,
+                                            "height": 9,
+                                            "element": {
+                                              "kind": "ElementReference",
+                                              "name": "k1"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "GridLayoutItem",
+                                          "spec": {
+                                            "x": 14,
+                                            "y": 0,
+                                            "width": 10,
+                                            "height": 9,
+                                            "element": {
+                                              "kind": "ElementReference",
+                                              "name": "k2"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "GridLayoutItem",
+                                          "spec": {
+                                            "x": 0,
+                                            "y": 9,
+                                            "width": 14,
+                                            "height": 10,
+                                            "element": {
+                                              "kind": "ElementReference",
+                                              "name": "k3"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "GridLayoutItem",
+                                          "spec": {
+                                            "x": 14,
+                                            "y": 9,
+                                            "width": 10,
+                                            "height": 10,
+                                            "element": {
+                                              "kind": "ElementReference",
+                                              "name": "k4"
+                                            }
+                                          }
+                                        },
+                                        {
+                                          "kind": "GridLayoutItem",
+                                          "spec": {
+                                            "x": 0,
+                                            "y": 19,
+                                            "width": 24,
+                                            "height": 11,
+                                            "element": {
+                                              "kind": "ElementReference",
+                                              "name": "k5"
+                                            }
+                                          }
+                                        }
+                                      ]
+                                    }
+                                  }
+                                }
+                              },
+                              {
+                                "kind": "RowsLayoutRow",
+                                "spec": {
+                                  "hideHeader": true,
+                                  "collapse": false,
+                                  "layout": {
+                                    "kind": "GridLayout",
+                                    "spec": {
+                                      "items": [
+                                        {
+                                          "kind": "GridLayoutItem",
+                                          "spec": {
+                                            "x": 0,
+                                            "y": 0,
+                                            "width": 24,
+                                            "height": 11,
+                                            "element": {
+                                              "kind": "ElementReference",
+                                              "name": "k6"
+                                            }
+                                          }
+                                        }
+                                      ]
+                                    }
+                                  },
+                                  "conditionalRendering": {
+                                    "kind": "ConditionalRenderingGroup",
+                                    "spec": {
+                                      "visibility": "show",
+                                      "condition": "and",
+                                      "items": [
+                                        {
+                                          "kind": "ConditionalRenderingVariable",
+                                          "spec": {
+                                            "variable": "request_id",
+                                            "operator": "matches",
+                                            "value": "^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"
+                                          }
+                                        }
+                                      ]
+                                    }
+                                  }
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "links": [
+      {
+        "title": "Molis Auth 看板",
+        "type": "link",
+        "icon": "external link",
+        "tooltip": "打开 Auth 日志看板",
+        "url": "/d/molis-auth-observability-v2/molis-auth-observability-v2?${env:queryparam}",
+        "tags": [],
+        "asDropdown": false,
+        "targetBlank": true,
+        "includeVars": false,
+        "keepTime": true
+      }
+    ],
+    "timeSettings": {
+      "from": "now-24h",
+      "to": "now",
+      "timezone": "browser",
+      "autoRefresh": "1m",
+      "autoRefreshIntervals": [
+        "1m",
+        "5m",
+        "15m",
+        "1h"
+      ],
+      "quickRanges": [
+        {
+          "display": "1h",
+          "from": "now-1h",
+          "to": "now"
+        },
+        {
+          "display": "6h",
+          "from": "now-6h",
+          "to": "now"
+        },
+        {
+          "display": "24h",
+          "from": "now-24h",
+          "to": "now"
+        },
+        {
+          "display": "7d",
+          "from": "now-7d",
+          "to": "now"
+        }
+      ],
+      "hideTimepicker": false,
+      "weekStart": "monday"
+    },
+    "variables": [
+      {
+        "kind": "DatasourceVariable",
+        "spec": {
+          "name": "datasource",
+          "label": "Loki 数据源",
+          "pluginId": "loki",
+          "regex": "",
+          "current": {
+            "text": "",
+            "value": ""
+          },
+          "options": [],
+          "refresh": "onDashboardLoad",
+          "multi": false,
+          "includeAll": false,
+          "allowCustomValue": false,
+          "hide": "dontHide",
+          "skipUrlSync": false
+        }
+      },
+      {
+        "kind": "CustomVariable",
+        "spec": {
+          "name": "env",
+          "label": "环境",
+          "query": "PROD 生产环境 : prod,TEST 测试环境 : test",
+          "options": [
+            {
+              "text": "PROD 生产环境",
+              "value": "prod"
+            },
+            {
+              "text": "TEST 测试环境",
+              "value": "test"
+            }
+          ],
+          "current": {
+            "text": "PROD 生产环境",
+            "value": "prod"
+          },
+          "multi": false,
+          "includeAll": false,
+          "allowCustomValue": false,
+          "hide": "dontHide",
+          "skipUrlSync": false
+        }
+      },
+      {
+        "kind": "TextVariable",
+        "spec": {
+          "name": "request_id",
+          "label": "X-Request-Id",
+          "current": {
+            "text": "",
+            "value": ""
+          },
+          "query": "",
+          "hide": "dontHide",
+          "skipUrlSync": false
+        }
+      }
+    ]
+  }
+}

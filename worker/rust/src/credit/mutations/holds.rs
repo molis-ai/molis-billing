@@ -171,7 +171,7 @@ impl Write<'_> {
             self.usage.reference_id.as_str().into(),
             self.usage.actor_user_id.as_str().into(),
             self.usage.calling_service.as_str().into(),
-            self.request_id.into(),
+            self.events.id.into(),
             integer(input.amount)?,
             integer(input.amount)?,
             integer(self.usage.occurred_at)?,

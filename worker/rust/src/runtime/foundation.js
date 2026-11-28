@@ -90,6 +90,7 @@ export async function authFetch(env, path, authorization, body, requestId) {
   if (!local && typeof binding?.fetch !== 'function') throw new Error('Auth transport unavailable')
 
   const url = new URL(path, local ? 'http://127.0.0.1:8787' : 'https://auth.internal')
+  const signal = AbortSignal.timeout(10_000)
   const request = new Request(url, {
     method: 'POST',
     headers: {
@@ -101,11 +102,43 @@ export async function authFetch(env, path, authorization, body, requestId) {
     },
     body,
     redirect: 'manual',
-    signal: AbortSignal.timeout(10_000),
+    signal,
   })
-  const response = await (local ? fetch(request) : binding.fetch(request))
-  const contentType = response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase()
-  if (contentType !== 'application/json' || (response.status >= 300 && response.status < 400))
-    throw new Error('Invalid Auth response')
-  return JSON.stringify({ status: response.status, result: await response.json() })
+  let abort
+  const deadline = new Promise((_, reject) => {
+    abort = () => reject(signal.reason)
+    signal.addEventListener('abort', abort, { once: true })
+  })
+  const fetchReply = async () => {
+    const response = await (local ? fetch(request) : binding.fetch(request))
+    signal.throwIfAborted()
+    const contentType = response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase()
+    if (contentType !== 'application/json' || (response.status >= 300 && response.status < 400))
+      throw new Error('Invalid Auth response')
+    const body = response.body?.pipeThrough(new TransformStream(), { signal })
+    const reader = body?.getReader()
+    if (!reader) throw new Error('Invalid Auth response')
+    const decoder = new TextDecoder('utf-8', { fatal: true })
+    let text = ''
+    let size = 0
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        size += value.byteLength
+        if (size > 16_384) throw new Error('Invalid Auth response')
+        text += decoder.decode(value, { stream: true })
+      }
+      // Rust validates the status and JSON envelope.
+      return JSON.stringify({
+        status: response.status,
+        result: JSON.parse(text + decoder.decode()),
+      })
+    } finally {
+      void reader.cancel().catch(() => {})
+    }
+  }
+  return Promise.race([fetchReply(), deadline]).finally(() =>
+    signal.removeEventListener('abort', abort),
+  )
 }

@@ -5,7 +5,9 @@ use worker::{D1Database, Env};
 use crate::{
     core::{
         http::{ApiError, ApiResult, generated_id},
-        idempotency, logging, storage,
+        idempotency,
+        logging::{self, RequestEvents},
+        storage,
     },
     credit,
     orders::Orders,
@@ -38,23 +40,21 @@ impl Step {
 }
 
 pub(crate) struct MaintenanceLog<'a> {
-    env: &'static str,
-    pub(crate) request_id: &'a str,
+    pub(crate) events: RequestEvents<'a>,
 }
 
 impl<'a> MaintenanceLog<'a> {
     pub(crate) fn new(env: &Env, request_id: &'a str) -> Self {
         Self {
-            env: logging::environment(env),
-            request_id,
+            events: RequestEvents::new(env, request_id),
         }
     }
 
     pub(crate) fn failure(&self, task: &'static str, error: &ApiError) {
         logging::event(
             "billing.maintenance.failure",
-            self.env,
-            self.request_id,
+            self.events.env,
+            self.events.id,
             [("task", json!(task)), ("code", json!(error.code))],
             true,
         );
@@ -88,8 +88,8 @@ impl<'a> MaintenanceLog<'a> {
             || purge.has_failure();
         logging::event(
             "billing.maintenance",
-            self.env,
-            self.request_id,
+            self.events.env,
+            self.events.id,
             [
                 ("duration_ms", json!(duration)),
                 ("budget_exhausted", json!(duration >= BUDGET_MS)),
@@ -118,31 +118,28 @@ pub(crate) async fn run(env: &Env) {
 pub(crate) async fn run_at(db: &D1Database, now: i64, log: &MaintenanceLog<'_>) {
     let started = storage::now();
     let deadline = started + BUDGET_MS;
-    let expire = log.step(
-        "orders.expire",
+    // Start each independent phase with its own share of the common deadline.
+    // One backlogged phase cannot prevent another from getting a D1 turn.
+    let phase_deadline = started + BUDGET_MS / 2;
+    let expire_orders = async {
         Orders::for_maintenance(db, now)
-            .expire_pending(log, deadline)
-            .await,
+            .expire_pending(log, phase_deadline)
+            .await
+    };
+    let (expire, sync, purge) = futures_util::future::join3(
+        expire_orders,
+        credit::sync_due(db, now, log, deadline),
+        idempotency::purge_expired(db, now, CLEANUP_BATCH),
+    )
+    .await;
+    let expire = log.step("orders.expire", expire);
+    let sync = log.step("credits.sync", sync);
+    let purge = log.step(
+        "receipts.purge",
+        purge.map(|processed| BatchResult {
+            processed,
+            failed: 0,
+        }),
     );
-    let sync = if storage::now() < deadline {
-        log.step(
-            "credits.sync",
-            credit::sync_due(db, now, log, deadline).await,
-        )
-    } else {
-        Step::Skipped
-    };
-    let purge = if storage::now() < deadline {
-        let result = idempotency::purge_expired(db, now, CLEANUP_BATCH).await;
-        log.step(
-            "receipts.purge",
-            result.map(|processed| BatchResult {
-                processed,
-                failed: 0,
-            }),
-        )
-    } else {
-        Step::Skipped
-    };
     log.finish(started, true, expire, sync, purge);
 }

@@ -2,6 +2,7 @@ use worker::{D1Database, D1PreparedStatement, D1Result};
 
 use crate::core::{
     http::ApiResult,
+    logging::RequestEvents,
     storage::{self, integer, prepare},
 };
 
@@ -40,13 +41,13 @@ pub(super) async fn balance(
     db: &D1Database,
     scope: &CreditScope<'_>,
     now: i64,
-    id: &str,
+    events: RequestEvents<'_>,
 ) -> ApiResult<Option<CreditPeriod>> {
     let [holds, archive, grant] = probes(db, scope, now)?;
     let [holds, archive, grant, period] =
         storage::batch_read(db, [holds, archive, grant, read_period(db, scope, now)?]).await?;
     if due([&holds, &archive, &grant])? {
-        sync_credit_periods(db, scope, now, id).await?;
+        sync_credit_periods(db, scope, now, events).await?;
         period_at(db, scope, now).await
     } else {
         storage::first_row(&period)

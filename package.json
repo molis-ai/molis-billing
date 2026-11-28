@@ -11,7 +11,7 @@
     "start": "node worker/scripts/environment-command.mjs start",
     "deploy": "node worker/scripts/environment-command.mjs deploy",
     "check": "npm --prefix worker run check && npm --prefix worker test",
-    "test": "node --test scripts/environment-properties.test.mjs && npm run check",
+    "test": "node --test scripts/*.test.mjs && npm run check",
     "build": "npm --prefix worker run build",
     "clippy": "npm --prefix worker run clippy",
     "format": "npm --prefix worker run format",

@@ -483,6 +483,7 @@ if (process.env.BILLING_ORDER_TEST_NO_MOCK === '1') {
       pending,
     )
     await error(f.create({ now, key: 'original' }, 'YEAR'), 409, 'IDEMPOTENCY_CONFLICT')
+    await error(f.pay(pending, { now, key: 'original' }), 409, 'IDEMPOTENCY_CONFLICT')
     const first = await data(f.call('/orders?limit=1', { now }))
     const second = await data(
       f.call(`/orders?limit=1&cursor=${encodeURIComponent(first.nextCursor)}`, { now }),

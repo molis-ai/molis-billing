@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises'
+import { readFile, readdir } from 'node:fs/promises'
 
 export async function sqlFile(file: string) {
   const sql = await readFile(new URL(`../${file}`, import.meta.url), 'utf8')
@@ -22,8 +22,11 @@ export async function sqlFile(file: string) {
 type Database = Awaited<ReturnType<import('miniflare').Miniflare['getD1Database']>>
 
 export async function applySchema(db: Database) {
-  const statements = await sqlFile('migrations/0001_billing_baseline.sql')
-  await db.batch(statements.map((sql) => db.prepare(sql)))
+  const migrations = await readdir(new URL('../migrations/', import.meta.url))
+  for (const migration of migrations.filter((file) => file.endsWith('.sql')).sort()) {
+    const statements = await sqlFile(`migrations/${migration}`)
+    await db.batch(statements.map((sql) => db.prepare(sql)))
+  }
 }
 
 export async function seedPlans(db: Database) {

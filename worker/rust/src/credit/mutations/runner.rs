@@ -7,6 +7,7 @@ use crate::{
     core::{
         http::{ApiError, ApiReply, ApiResult, generated_id as new_id, read_json},
         idempotency::{self, Audit, RECEIPT_TTL_MS, ReceiptKey, Success},
+        logging::RequestEvents,
         storage::{self, CommitFailure, MAX_INTEGER, prepare},
     },
 };
@@ -32,7 +33,7 @@ struct AuditDetails {
 pub(super) struct Write<'a> {
     pub(super) db: &'a D1Database,
     pub(super) usage: &'a Usage,
-    pub(super) request_id: &'a str,
+    pub(super) events: RequestEvents<'a>,
     pub(super) idempotency_key: &'a str,
     pub(super) now: i64,
 }
@@ -42,7 +43,7 @@ pub(in crate::credit) async fn handle(
     mut request: Request,
     db: &D1Database,
     now: i64,
-    request_id: &str,
+    events: RequestEvents<'_>,
 ) -> ApiResult<ApiReply> {
     let idempotency_key = idempotency::header(&request)?;
 
@@ -51,7 +52,7 @@ pub(in crate::credit) async fn handle(
         db,
         usage,
         idempotency_key: &idempotency_key,
-        request_id,
+        events,
         now,
     };
     match route {
@@ -145,11 +146,29 @@ impl Write<'_> {
 }
 
 impl Write<'_> {
-    pub(super) async fn run(
+    async fn run(
         &self,
         operation: Operation<'_>,
         body: &Value,
         segment: Option<(usize, bool)>,
+    ) -> ApiResult<ApiReply> {
+        let (action, amount) = match operation {
+            Operation::Hold(input) => ("hold", input.amount),
+            Operation::Consume(input) => ("consume", input.amount),
+            Operation::Settle(_, segment) => ("settle", segment.amount),
+            Operation::Release(_) => ("release", 0),
+        };
+        self.commit_operation(operation, body, segment, action)
+            .await
+            .inspect_err(|error| self.events.credit(action, amount, Some(error)))
+    }
+
+    async fn commit_operation(
+        &self,
+        operation: Operation<'_>,
+        body: &Value,
+        segment: Option<(usize, bool)>,
+        action: &'static str,
     ) -> ApiResult<ApiReply> {
         let target = match operation {
             Operation::Settle(id, _) | Operation::Release(id) => id,
@@ -263,7 +282,7 @@ impl Write<'_> {
             let same_period = matches!(operation,Operation::Settle(_,seg) if held_period.as_ref().is_some_and(|period|seg.occurred_at<period.expires_at));
             let pending = snapshot::due([&timeout, &archive, &grant])?;
             if pending && (!same_period || replay.is_some()) {
-                sync_credit_periods(self.db, &scope, self.now, self.request_id).await?;
+                sync_credit_periods(self.db, &scope, self.now, self.events).await?;
                 continue;
             }
             if let Some(mut reply) = replay {
@@ -302,6 +321,11 @@ impl Write<'_> {
                     return Err(error);
                 }
             };
+            let amount = match operation {
+                Operation::Hold(input) => input.amount,
+                Operation::Release(_) => -mutation.delta.reserved,
+                _ => mutation.amount.unwrap_or_default(),
+            };
             let audit_id = durable_audit.clone().unwrap_or_else(new_id);
             let ledger_id = new_id();
             let status = if matches!(operation, Operation::Hold(_)) {
@@ -330,7 +354,7 @@ impl Write<'_> {
                 target_id: mutation.hold.as_ref().map_or(target, |hold| &hold.id),
                 product: &self.usage.product,
                 owner: &self.usage.owner,
-                request_id: self.request_id,
+                request_id: self.events.id,
                 details: &detail,
                 created_at: self.now,
             };
@@ -371,11 +395,14 @@ impl Write<'_> {
                 .await;
             match committed {
                 Ok(_) => {
+                    if mutation.period_id.is_some() {
+                        self.events.credit(action, amount, None);
+                    }
                     if pending
                         && segment.is_some_and(|(_, last)| last)
                         && let Some(id) = hold_id
                     {
-                        sync_credit_periods(self.db, &scope, self.now, self.request_id).await?;
+                        sync_credit_periods(self.db, &scope, self.now, self.events).await?;
                         response["data"]["hold"] =
                             json!(find_hold(self.db, &scope, id).await?.snapshot());
                     }

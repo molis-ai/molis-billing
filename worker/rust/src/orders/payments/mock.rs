@@ -2,7 +2,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use worker::{Env, Request};
 
-use crate::core::http::{ApiError, ApiResult};
+use crate::core::http::{ApiError, ApiResult, read_body};
 
 use super::processor::{Event, Kind, PaymentProvider, Verification};
 
@@ -73,13 +73,7 @@ async fn verify_request(request: &mut Request, env: &Env) -> ApiResult<Event> {
         .ok()
         .flatten()
         .ok_or(ApiError::FORBIDDEN)?;
-    let bytes = request
-        .bytes()
-        .await
-        .map_err(|_| ApiError::INVALID_REQUEST)?;
-    if bytes.len() > 4096 {
-        return Err(ApiError::INVALID_REQUEST);
-    }
+    let bytes = read_body(request, 4096).await?;
     if !verify_signature(&secret, &bytes, &signature) {
         return Err(ApiError::FORBIDDEN);
     }
