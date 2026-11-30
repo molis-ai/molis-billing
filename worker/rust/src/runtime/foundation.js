@@ -95,7 +95,7 @@ export async function authFetch(env, path, authorization, body, requestId) {
     method: 'POST',
     headers: {
       Accept: 'application/json',
-      Authorization: authorization,
+      ...(authorization ? { Authorization: authorization } : {}),
       'Content-Type': 'application/json',
       'X-Molis-Internal-Secret': secret,
       'X-Request-Id': requestId,

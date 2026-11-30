@@ -3,7 +3,7 @@ use worker::{D1Database, Env, Method, Request, Response, Result};
 
 use crate::core::{
     http::{ApiError, ApiReply, ApiResult, json_response, read_json, request_id, valid_id},
-    identity::{UserAccess, UserContext, authorize_user, require_internal_channel},
+    identity::{UserAccess, UserContext, authorize_user, user_session_scope},
     logging::{self, RequestEvents},
     storage,
 };
@@ -53,18 +53,23 @@ pub(crate) enum Route<'a> {
 impl Route<'_> {
     fn user_access(&self) -> Option<UserAccess> {
         match self {
-            Self::Catalog
-            | Self::Subscription
-            | Self::CreditBalance
-            | Self::CreditLedger
-            | Self::Entitlement => Some(UserAccess::Read),
-            Self::ListOrders | Self::GetOrder(_) | Self::CreateOrder | Self::Refund(_) => {
-                Some(UserAccess::Manage)
+            Self::Catalog | Self::Entitlement => Some(UserAccess::Active),
+            Self::Subscription | Self::CreditBalance | Self::CreditLedger => {
+                Some(UserAccess::History)
             }
+            Self::ListOrders | Self::GetOrder(_) => Some(UserAccess::OrderHistory),
+            Self::CreateOrder | Self::Refund(_) => Some(UserAccess::Manage),
             #[cfg(feature = "mock-payment")]
             Self::MockPay(_) => Some(UserAccess::Manage),
             _ => None,
         }
+    }
+
+    fn accepts_product_session(&self) -> bool {
+        matches!(
+            self,
+            Self::Subscription | Self::CreditBalance | Self::CreditLedger | Self::Entitlement
+        )
     }
 
     fn paginated(&self) -> bool {
@@ -321,10 +326,18 @@ async fn handle_user(
     mut request: Request,
     context: &RequestContext<'_>,
 ) -> ApiResult<ApiReply> {
-    require_internal_channel(&request, context.env)?;
+    let scope = user_session_scope(&request, context.env, route.accepts_product_session())?;
     let subject = UserContext::from_request(&request, route.paginated())?;
     validate_user_request(route, &mut request).await?;
-    let user = authorize_user(&request, context.env, subject, access, context.request_id).await?;
+    let user = authorize_user(
+        &request,
+        context.env,
+        subject,
+        access,
+        scope,
+        context.request_id,
+    )
+    .await?;
     let db = context.db()?;
     match route {
         Route::CreditBalance | Route::CreditLedger => {

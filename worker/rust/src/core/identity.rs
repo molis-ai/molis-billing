@@ -10,6 +10,9 @@ use crate::core::{
     logging, storage,
 };
 
+const VERIFY_SUBJECT: &str = "/internal/v1/subjects/verify";
+const VERIFY_MEMBERS: &str = "/internal/v1/tenants/members/verify";
+const AUTHORIZE_AUDIT: &str = "/internal/v1/platform/audit/authorize";
 const INTERNAL_HEADER: &str = "X-Molis-Internal-Secret";
 
 #[wasm_bindgen(module = "/src/runtime/foundation.js")]
@@ -56,6 +59,13 @@ pub(crate) enum Role {
     Member,
 }
 
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum TenantStatus {
+    Active,
+    Disabled,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct VerifiedUser {
@@ -63,9 +73,14 @@ pub(crate) struct VerifiedUser {
     pub(crate) product: String,
     pub(crate) owner: Owner,
     pub(crate) role: Role,
+    tenant_status: Option<TenantStatus>,
 }
 
 impl VerifiedUser {
+    pub(crate) fn tenant_disabled(&self) -> bool {
+        self.tenant_status == Some(TenantStatus::Disabled)
+    }
+
     pub(crate) fn ledger_actor_filter(&self) -> Option<&str> {
         (self.role == Role::Member).then_some(&self.user_id)
     }
@@ -73,8 +88,25 @@ impl VerifiedUser {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UserAccess {
-    Read,
+    Active,
+    History,
+    OrderHistory,
     Manage,
+}
+
+impl UserAccess {
+    fn allows_disabled_tenant(self) -> bool {
+        matches!(self, Self::History | Self::OrderHistory)
+    }
+
+    fn requires_manager(self) -> bool {
+        matches!(self, Self::OrderHistory | Self::Manage)
+    }
+}
+
+pub(crate) enum SessionScope {
+    Console,
+    Product,
 }
 
 #[derive(Debug)]
@@ -141,6 +173,23 @@ pub(crate) fn require_internal_channel(request: &Request, env: &Env) -> ApiResul
     Ok(())
 }
 
+pub(crate) fn user_session_scope(
+    request: &Request,
+    env: &Env,
+    product_supported: bool,
+) -> ApiResult<SessionScope> {
+    if product_supported
+        && !request
+            .headers()
+            .has(INTERNAL_HEADER)
+            .map_err(|_| ApiError::BILLING_UNAVAILABLE)?
+    {
+        return Ok(SessionScope::Product);
+    }
+    require_internal_channel(request, env)?;
+    Ok(SessionScope::Console)
+}
+
 fn valid_secret(value: &str) -> bool {
     value.len() == 43
         && value
@@ -153,20 +202,23 @@ pub(crate) async fn authorize_user(
     env: &Env,
     subject: UserContext,
     access: UserAccess,
+    scope: SessionScope,
     request_id: &str,
 ) -> ApiResult<VerifiedUser> {
     let mut owner = json!({ "kind": subject.owner_kind });
     if let Some(id) = &subject.owner_id {
         owner["id"] = json!(id);
     }
-    let data = call_auth(
-        request,
-        env,
-        "/internal/v1/subjects/verify",
-        json!({ "product": subject.product, "owner": owner }),
-        request_id,
-    )
-    .await?;
+    let allow_disabled_tenant =
+        subject.owner_kind == OwnerKind::Tenant && access.allows_disabled_tenant();
+    let mut body = json!({ "product": subject.product, "owner": owner });
+    if allow_disabled_tenant {
+        body["allowDisabledTenant"] = json!(true);
+    }
+    if matches!(scope, SessionScope::Product) {
+        body["sessionScope"] = json!("ANY");
+    }
+    let data = call_auth(env, VERIFY_SUBJECT, &bearer(request)?, body, request_id).await?;
     let verified: VerifiedUser =
         serde_json::from_value(data).map_err(|_| ApiError::AUTH_UNAVAILABLE)?;
     if !valid_id(&verified.user_id)
@@ -176,11 +228,16 @@ pub(crate) async fn authorize_user(
         || subject.owner_id.is_some_and(|id| id != verified.owner.id)
         || (verified.owner.kind == OwnerKind::User
             && (verified.role != Role::Personal || verified.owner.id != verified.user_id))
+        || (verified.owner.kind == OwnerKind::User && verified.tenant_status.is_some())
         || (verified.owner.kind == OwnerKind::Tenant && verified.role == Role::Personal)
+        || (allow_disabled_tenant && verified.tenant_status.is_none())
     {
         return Err(ApiError::AUTH_UNAVAILABLE);
     }
-    if access == UserAccess::Manage && verified.role == Role::Member {
+    if verified.tenant_disabled() && (!allow_disabled_tenant || verified.role == Role::Member) {
+        return Err(ApiError::TENANT_DISABLED);
+    }
+    if access.requires_manager() && verified.role == Role::Member {
         return Err(ApiError::FORBIDDEN);
     }
     Ok(verified)
@@ -192,9 +249,9 @@ pub(crate) async fn authorize_platform_audit(
     request_id: &str,
 ) -> ApiResult<()> {
     let data = call_auth(
-        request,
         env,
-        "/internal/v1/platform/audit/authorize",
+        AUTHORIZE_AUDIT,
+        &bearer(request)?,
         json!({}),
         request_id,
     )
@@ -210,14 +267,59 @@ pub(crate) async fn authorize_platform_audit(
     Ok(())
 }
 
-async fn call_auth(
-    request: &Request,
+/// Private billing operations have no user bearer. The actor comes from the
+/// trusted caller or the stored order. Current membership is needed for new usage.
+pub(crate) async fn require_active_tenant(
     env: &Env,
-    path: &str,
-    body: Value,
+    tenant_id: &str,
+    actor: &str,
+    require_membership: bool,
     request_id: &str,
-) -> ApiResult<Value> {
-    let authorization = request
+) -> ApiResult<()> {
+    let data = call_auth(
+        env,
+        VERIFY_MEMBERS,
+        "",
+        json!({ "tenantId": tenant_id, "userIds": [actor] }),
+        request_id,
+    )
+    .await?;
+    let verified: VerifiedMembers =
+        serde_json::from_value(data).map_err(|_| ApiError::AUTH_UNAVAILABLE)?;
+    if verified.tenant_id != tenant_id
+        || verified.active_members.len() > 1
+        || verified
+            .active_members
+            .iter()
+            .any(|member| member.user_id != actor)
+    {
+        return Err(ApiError::AUTH_UNAVAILABLE);
+    }
+    if verified.tenant_status == TenantStatus::Disabled {
+        return Err(ApiError::TENANT_DISABLED);
+    }
+    if require_membership && verified.active_members.is_empty() {
+        return Err(ApiError::NOT_FOUND);
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VerifiedMembers {
+    tenant_id: String,
+    tenant_status: TenantStatus,
+    active_members: Vec<VerifiedMember>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VerifiedMember {
+    user_id: String,
+}
+
+fn bearer(request: &Request) -> ApiResult<String> {
+    request
         .headers()
         .get("Authorization")
         .ok()
@@ -227,10 +329,18 @@ async fn call_auth(
                 !token.is_empty() && !token.bytes().any(|byte| byte.is_ascii_whitespace())
             })
         })
-        .ok_or(ApiError::UNAUTHENTICATED)?;
+        .ok_or(ApiError::UNAUTHENTICATED)
+}
 
+async fn call_auth(
+    env: &Env,
+    path: &str,
+    authorization: &str,
+    body: Value,
+    request_id: &str,
+) -> ApiResult<Value> {
     let started = storage::now();
-    let result = fetch_auth(env, path, &authorization, &body.to_string(), request_id).await;
+    let result = fetch_auth(env, path, authorization, &body.to_string(), request_id).await;
     let (status, error) = match &result {
         Ok((status, result)) => (*status, result.as_ref().err()),
         Err(error) => (error.status, Some(error)),
@@ -243,10 +353,10 @@ async fn call_auth(
             ("upstream", json!("molis-auth")),
             (
                 "action",
-                json!(if path == "/internal/v1/subjects/verify" {
-                    "authorize_user"
-                } else {
-                    "authorize_platform_audit"
+                json!(match path {
+                    VERIFY_SUBJECT => "authorize_user",
+                    VERIFY_MEMBERS => "verify_members",
+                    _ => "authorize_platform_audit",
                 }),
             ),
             ("status", json!(status)),

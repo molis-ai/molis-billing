@@ -3,10 +3,11 @@ use serde_json::{Value, json};
 use worker::{D1Database, Request};
 
 use crate::{
-    app::Route,
+    app::{RequestContext, Route},
     core::{
         http::{ApiError, ApiReply, ApiResult, generated_id as new_id, read_json},
         idempotency::{self, Audit, RECEIPT_TTL_MS, ReceiptKey, Success},
+        identity::{OwnerKind, require_active_tenant},
         logging::RequestEvents,
         storage::{self, CommitFailure, MAX_INTEGER, prepare},
     },
@@ -41,15 +42,16 @@ pub(super) struct Write<'a> {
 pub(in crate::credit) async fn handle(
     route: &Route<'_>,
     mut request: Request,
-    db: &D1Database,
-    now: i64,
-    events: RequestEvents<'_>,
+    context: &RequestContext<'_>,
 ) -> ApiResult<ApiReply> {
+    let db = context.db()?;
+    let now = context.now;
+    let events = RequestEvents::new(context.env, context.request_id);
     let idempotency_key = idempotency::header(&request)?;
 
     let body: Value = read_json(&mut request).await?.ok_or(INVALID)?;
     let make = |usage| Write {
-        db,
+        db: &db,
         usage,
         idempotency_key: &idempotency_key,
         events,
@@ -63,6 +65,7 @@ pub(in crate::credit) async fn handle(
             if !(input.usage.occurred_at + 1..=MAX_INTEGER).contains(&input.expires_at) {
                 return Err(INVALID);
             }
+            authorize_team(context, &input.usage, true).await?;
             make(&input.usage)
                 .run(Operation::Hold(&input), &body, None)
                 .await
@@ -71,6 +74,7 @@ pub(in crate::credit) async fn handle(
             let input: ConsumeRequest = parse(&body)?;
             input.usage.validate(now)?;
             check_amount(input.amount)?;
+            authorize_team(context, &input.usage, true).await?;
             make(&input.usage)
                 .run(Operation::Consume(&input), &body, None)
                 .await
@@ -78,15 +82,35 @@ pub(in crate::credit) async fn handle(
         Route::SettleHold(id) => {
             let input: SettleRequest = parse(&body)?;
             input.usage.validate(now)?;
+            authorize_team(context, &input.usage, false).await?;
             make(&input.usage).settle(id, &input.segments, &body).await
         }
         Route::ReleaseHold(id) => {
             let usage: Usage = parse(&body)?;
             usage.validate(now)?;
+            authorize_team(context, &usage, false).await?;
             make(&usage).run(Operation::Release(id), &body, None).await
         }
         _ => Err(ApiError::NOT_FOUND),
     }
+}
+
+async fn authorize_team(
+    context: &RequestContext<'_>,
+    usage: &Usage,
+    require_membership: bool,
+) -> ApiResult<()> {
+    if usage.owner.kind == OwnerKind::Tenant {
+        require_active_tenant(
+            context.env,
+            &usage.owner.id,
+            &usage.actor_user_id,
+            require_membership,
+            context.request_id,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 fn parse<T: serde::de::DeserializeOwned>(body: &Value) -> ApiResult<T> {

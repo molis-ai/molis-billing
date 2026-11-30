@@ -63,6 +63,11 @@ async function setup(t: TestContext, environment = 'test', withWebhookSecret = t
           return Response.json({ error: { code: 'FORBIDDEN' } }, { status: 403 })
         return Response.json({ data: { userId: actor, permission: 'AUDIT_READ' } })
       }
+      if (url.pathname === '/internal/v1/tenants/members/verify') {
+        assert.equal(actor, undefined)
+        const { tenantId } = await request.json()
+        return Response.json({ data: { tenantId, tenantStatus: 'ACTIVE', activeMembers: [] } })
+      }
       assert.equal(url.pathname, '/internal/v1/subjects/verify')
       const { product, owner } = await request.json()
       return Response.json({
@@ -71,6 +76,7 @@ async function setup(t: TestContext, environment = 'test', withWebhookSecret = t
           role: owner.kind === 'USER' ? 'SELF' : actor === 'member' ? 'MEMBER' : 'ADMIN',
           owner: { kind: owner.kind, id: owner.id ?? 'user-fixture' },
           product,
+          ...(owner.kind === 'TENANT' && { tenantStatus: 'ACTIVE' }),
         },
       })
     },

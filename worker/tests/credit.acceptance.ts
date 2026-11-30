@@ -21,21 +21,42 @@ const teamOther = { kind: 'TENANT', id: 'team-2' }
 const credentials = { 'X-Molis-Internal-Secret': secret }
 const query = (owner = team) => '?ownerKind=' + owner.kind + '&ownerId=' + owner.id
 
-function auth(request: Request) {
+async function auth(request: Request, tenantDisabled = false) {
   const token = request.headers.get('Authorization')
-  assert.equal(new URL(request.url).pathname, '/internal/v1/subjects/verify')
+  const path = new URL(request.url).pathname
   assert.equal(request.headers.get('X-Molis-Internal-Secret'), secret)
+  if (path === '/internal/v1/tenants/members/verify') {
+    assert.equal(token, null)
+    const { tenantId, userIds } = await request.json()
+    return Response.json({
+      data: {
+        tenantId,
+        tenantStatus: tenantDisabled ? 'DISABLED' : 'ACTIVE',
+        activeMembers: userIds.map((userId: string) => ({
+          userId,
+          membershipId: 'member-' + userId,
+          role: 'MEMBER',
+        })),
+      },
+    })
+  }
+  assert.equal(path, '/internal/v1/subjects/verify')
   if (token === 'Bearer left')
     return Response.json({ error: { code: 'FORBIDDEN' } }, { status: 403 })
-  return request.json().then(({ product, owner }) =>
-    Response.json({
-      data: {
-        userId: 'user-1',
-        product,
-        owner: { kind: owner.kind, id: owner.id ?? 'user-1' },
-        role: owner.kind === 'USER' ? 'SELF' : token === 'Bearer member' ? 'MEMBER' : 'ADMIN',
-      },
-    }),
+  return request.json().then(({ product, owner, allowDisabledTenant }) =>
+    tenantDisabled && owner.kind === 'TENANT' && !allowDisabledTenant
+      ? Response.json({ error: { code: 'TENANT_DISABLED' } }, { status: 403 })
+      : Response.json({
+          data: {
+            userId: 'user-1',
+            product,
+            owner: { kind: owner.kind, id: owner.id ?? 'user-1' },
+            role: owner.kind === 'USER' ? 'SELF' : token === 'Bearer member' ? 'MEMBER' : 'ADMIN',
+            ...(owner.kind === 'TENANT' && {
+              tenantStatus: tenantDisabled ? 'DISABLED' : 'ACTIVE',
+            }),
+          },
+        }),
   )
 }
 
@@ -52,13 +73,14 @@ function usage(referenceId: string, occurredAt: number, overrides = {}) {
 }
 
 async function testFixture(t: TestContext) {
+  let tenantDisabled = false
   const runtime = startLocalRuntime({
     triggerHandlers: true,
     bindings: {
       MOLIS_ENVIRONMENT: 'test',
       MOLIS_INTERNAL_SECRET: secret,
     },
-    auth,
+    auth: (request: Request) => auth(request, tenantDisabled),
   })
   t.after(() => runtime.dispose())
   const db = await runtime.getD1Database('DB', 'billing')
@@ -126,8 +148,51 @@ async function testFixture(t: TestContext) {
   const ledger = (at: number, actor = 'admin', owner = team, page = '') =>
     call(user + '/ledger' + query(owner) + page, at, undefined, 'ledger', actor)
   const rows = async (sql: string) => (await db.prepare(sql).all()).results
-  return { runtime, caller, db, call, pending, buy, balance, ledger, rows }
+  return {
+    runtime,
+    caller,
+    db,
+    call,
+    pending,
+    buy,
+    balance,
+    ledger,
+    rows,
+    disableTenant: () => {
+      tenantDisabled = true
+    },
+  }
 }
+
+test('Disabled team balance reads do not write and private credit operations fail closed', async (t) => {
+  const { call, buy, balance, ledger, rows, disableTenant } = await testFixture(t)
+  await buy('disabled-team')
+  const holdRequest = { ...usage('pending-job', first), amount: 10, expiresAt: next + 1_000 }
+  const opened = await call(internal + '/holds', first, holdRequest, 'hold-while-active')
+  assert.equal(opened.status, 201)
+  const hold = opened.data.hold.id
+  const before = await rows('SELECT * FROM billing_credit_ledger ORDER BY id')
+  disableTenant()
+  assert.equal((await balance(first)).data.available, 490)
+  assert.equal((await balance(next)).data.available, 0)
+  assert.equal((await ledger(next)).status, 200)
+  assert.equal((await balance(next, 'member')).error.code, 'TENANT_DISABLED')
+  for (const [path, body] of [
+    ['/holds', holdRequest],
+    ['/consume', { ...usage('pending-job', first), amount: 1 }],
+    [
+      '/holds/' + hold + '/settle',
+      { ...usage('pending-job', first), segments: [{ occurredAt: first, amount: 1 }] },
+    ],
+    ['/holds/' + hold + '/release', usage('pending-job', first)],
+  ] as const) {
+    const reply = await call(internal + path, first, body, 'disabled-write')
+    assert.equal(reply.status, 403)
+    assert.equal(reply.error.code, 'TENANT_DISABLED')
+  }
+  assert.deepEqual(await rows('SELECT * FROM billing_credit_ledger ORDER BY id'), before)
+  assert.equal((await rows('SELECT id FROM billing_credit_period')).length, 1)
+})
 
 test('A03 first month is atomic with payment and concurrent turnover has one grant and expiry', async (t) => {
   const { call, pending, balance, rows } = await testFixture(t)
