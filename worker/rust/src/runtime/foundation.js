@@ -89,6 +89,8 @@ export async function authFetch(env, path, authorization, body, requestId) {
     env.MOLIS_ENVIRONMENT === 'test' || env.MOLIS_ENVIRONMENT === 'prod' ? env.AUTH : undefined
   if (!local && typeof binding?.fetch !== 'function') throw new Error('Auth transport unavailable')
 
+  // A membership assertion may include 200 pairs of bounded user and membership IDs.
+  const maxResponseBytes = path === '/internal/v1/tenants/members/verify' ? 65_536 : 16_384
   const url = new URL(path, local ? 'http://127.0.0.1:8787' : 'https://auth.internal')
   const signal = AbortSignal.timeout(10_000)
   const request = new Request(url, {
@@ -126,7 +128,7 @@ export async function authFetch(env, path, authorization, body, requestId) {
         const { done, value } = await reader.read()
         if (done) break
         size += value.byteLength
-        if (size > 16_384) throw new Error('Invalid Auth response')
+        if (size > maxResponseBytes) throw new Error('Invalid Auth response')
         text += decoder.decode(value, { stream: true })
       }
       // Rust validates the status and JSON envelope.

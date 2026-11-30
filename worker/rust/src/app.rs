@@ -3,13 +3,14 @@ use worker::{D1Database, Env, Method, Request, Response, Result};
 
 use crate::core::{
     http::{ApiError, ApiReply, ApiResult, json_response, read_json, request_id, valid_id},
-    identity::{UserAccess, UserContext, authorize_user, user_session_scope},
+    identity::{OwnerKind, UserAccess, UserContext, authorize_user, user_session_scope},
     logging::{self, RequestEvents},
     storage,
 };
 use crate::{
     audit, catalog, credit,
     orders::{Orders, webhook},
+    seats,
 };
 
 pub(crate) struct RequestContext<'a> {
@@ -41,6 +42,9 @@ pub(crate) enum Route<'a> {
     CreditBalance,
     CreditLedger,
     Entitlement,
+    ListSeats,
+    AssignSeat,
+    RevokeSeat(&'a str),
     PlatformAudit,
     CreateHold,
     SettleHold(&'a str),
@@ -54,11 +58,13 @@ impl Route<'_> {
     fn user_access(&self) -> Option<UserAccess> {
         match self {
             Self::Catalog | Self::Entitlement => Some(UserAccess::Active),
-            Self::Subscription | Self::CreditBalance | Self::CreditLedger => {
+            Self::Subscription | Self::CreditBalance | Self::CreditLedger | Self::ListSeats => {
                 Some(UserAccess::History)
             }
             Self::ListOrders | Self::GetOrder(_) => Some(UserAccess::OrderHistory),
-            Self::CreateOrder | Self::Refund(_) => Some(UserAccess::Manage),
+            Self::CreateOrder | Self::Refund(_) | Self::AssignSeat | Self::RevokeSeat(_) => {
+                Some(UserAccess::Manage)
+            }
             #[cfg(feature = "mock-payment")]
             Self::MockPay(_) => Some(UserAccess::Manage),
             _ => None,
@@ -78,7 +84,7 @@ impl Route<'_> {
 
     fn needs_key(&self) -> bool {
         match self {
-            Self::CreateOrder | Self::Refund(_) => true,
+            Self::CreateOrder | Self::Refund(_) | Self::AssignSeat | Self::RevokeSeat(_) => true,
             #[cfg(feature = "mock-payment")]
             Self::MockPay(_) => true,
             _ => false,
@@ -87,8 +93,8 @@ impl Route<'_> {
 
     fn user_body(&self) -> UserBody {
         match self {
-            Self::CreateOrder => UserBody::Json,
-            Self::Entitlement | Self::Refund(_) => UserBody::EmptyJson,
+            Self::CreateOrder | Self::AssignSeat => UserBody::Json,
+            Self::Entitlement | Self::Refund(_) | Self::RevokeSeat(_) => UserBody::EmptyJson,
             #[cfg(feature = "mock-payment")]
             Self::MockPay(_) => UserBody::EmptyJson,
             _ => UserBody::None,
@@ -109,6 +115,8 @@ impl Route<'_> {
             Self::CreditBalance => "/api/v1/credits/balance",
             Self::CreditLedger => "/api/v1/credits/ledger",
             Self::Entitlement => "/api/v1/entitlements/check",
+            Self::ListSeats | Self::AssignSeat => "/api/v1/seats",
+            Self::RevokeSeat(_) => "/api/v1/seats/{id}/revoke",
             Self::PlatformAudit => "/internal/v1/audit-events",
             Self::CreateHold => "/internal/v1/credits/holds",
             Self::SettleHold(_) => "/internal/v1/credits/holds/{id}/settle",
@@ -146,6 +154,11 @@ fn route(method: Method, path: &str) -> Route<'_> {
         (Method::Get, ["", "api", "v1", "credits", "balance"]) => Route::CreditBalance,
         (Method::Get, ["", "api", "v1", "credits", "ledger"]) => Route::CreditLedger,
         (Method::Post, ["", "api", "v1", "entitlements", "check"]) => Route::Entitlement,
+        (Method::Get, ["", "api", "v1", "seats"]) => Route::ListSeats,
+        (Method::Post, ["", "api", "v1", "seats"]) => Route::AssignSeat,
+        (Method::Post, ["", "api", "v1", "seats", id, "revoke"]) if valid_id(id) => {
+            Route::RevokeSeat(id)
+        }
         (Method::Get, ["", "internal", "v1", "audit-events"]) => Route::PlatformAudit,
         (Method::Post, ["", "internal", "v1", "credits", "holds"]) => Route::CreateHold,
         (Method::Post, ["", "internal", "v1", "credits", "holds", id, "settle"])
@@ -196,7 +209,8 @@ pub(crate) async fn handle(request: Request, env: Env) -> Result<Response> {
     }
     if route == Route::Entitlement {
         let (allowed, reason) = match &result {
-            Ok(reply) if reply.body["data"]["active"] == true => (true, "ok"),
+            Ok(reply) if reply.body["data"]["entitlements"].is_object() => (true, "ok"),
+            Ok(reply) if reply.body["data"]["active"] == true => (false, "seat_required"),
             Ok(_) => (false, "inactive"),
             Err(error) => (false, error.code),
         };
@@ -328,6 +342,13 @@ async fn handle_user(
 ) -> ApiResult<ApiReply> {
     let scope = user_session_scope(&request, context.env, route.accepts_product_session())?;
     let subject = UserContext::from_request(&request, route.paginated())?;
+    let is_seat_route = matches!(
+        route,
+        Route::ListSeats | Route::AssignSeat | Route::RevokeSeat(_)
+    );
+    if is_seat_route && subject.owner_kind != OwnerKind::Tenant {
+        return Err(ApiError::INVALID_REQUEST);
+    }
     validate_user_request(route, &mut request).await?;
     let user = authorize_user(
         &request,
@@ -342,6 +363,9 @@ async fn handle_user(
     match route {
         Route::CreditBalance | Route::CreditLedger => {
             credit::handle_user(route, &request, &db, &user, context).await
+        }
+        Route::ListSeats | Route::AssignSeat | Route::RevokeSeat(_) => {
+            seats::handle(route, request, &db, &user, context).await
         }
         Route::Catalog => {
             let plans = catalog::list_plans(&db, &user.product, user.owner.kind).await?;

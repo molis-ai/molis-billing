@@ -1,6 +1,7 @@
 //! Identity comes from a fresh server-to-server Auth assertion for the specific subject.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use subtle::ConstantTimeEq;
 use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
 use worker::{Env, Request};
@@ -274,32 +275,44 @@ pub(crate) async fn require_active_tenant_member(
     actor: &str,
     request_id: &str,
 ) -> ApiResult<()> {
+    let members = active_tenant_members(env, tenant_id, &[actor], request_id).await?;
+    if members.contains(actor) {
+        Ok(())
+    } else {
+        Err(ApiError::NOT_FOUND)
+    }
+}
+
+/// Verifies only the submitted IDs and rejects an assertion for a disabled tenant.
+pub(crate) async fn active_tenant_members(
+    env: &Env,
+    tenant_id: &str,
+    user_ids: &[&str],
+    request_id: &str,
+) -> ApiResult<HashSet<String>> {
     let data = call_auth(
         env,
         VERIFY_MEMBERS,
         "",
-        json!({ "tenantId": tenant_id, "userIds": [actor] }),
+        json!({ "tenantId": tenant_id, "userIds": user_ids }),
         request_id,
     )
     .await?;
     let verified: VerifiedMembers =
         serde_json::from_value(data).map_err(|_| ApiError::AUTH_UNAVAILABLE)?;
-    if verified.tenant_id != tenant_id
-        || verified.active_members.len() > 1
-        || verified
-            .active_members
-            .iter()
-            .any(|member| member.user_id != actor)
-    {
+    if verified.tenant_id != tenant_id {
         return Err(ApiError::AUTH_UNAVAILABLE);
     }
     if verified.tenant_status == TenantStatus::Disabled {
         return Err(ApiError::TENANT_DISABLED);
     }
-    if verified.active_members.is_empty() {
-        return Err(ApiError::NOT_FOUND);
+    let mut members = HashSet::new();
+    for member in verified.active_members {
+        if !user_ids.contains(&member.user_id.as_str()) || !members.insert(member.user_id) {
+            return Err(ApiError::AUTH_UNAVAILABLE);
+        }
     }
-    Ok(())
+    Ok(members)
 }
 
 #[derive(Deserialize)]

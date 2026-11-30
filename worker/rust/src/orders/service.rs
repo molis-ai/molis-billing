@@ -9,11 +9,12 @@ use crate::{
     core::calendar::{self, Interval},
     core::http::{ApiError, ApiReply, ApiResult, generated_id as new_id, valid_id},
     core::idempotency::{self, Audit, RECEIPT_TTL_MS, Receipt, ReceiptKey, Success},
-    core::identity::VerifiedUser,
+    core::identity::{OwnerKind, VerifiedUser},
     core::logging::RequestEvents,
     core::pagination::Page,
     core::storage::{self, CommitFailure, db_result, integer, prepare},
     maintenance::{BatchResult, CLEANUP_BATCH, MaintenanceLog},
+    seats::seat_probe,
 };
 
 use super::model::{Order, Subject, Timeline};
@@ -64,7 +65,7 @@ impl<'a> Orders<'a> {
         };
         match route {
             Route::Subscription => self.subscription(subject, user).await.map(ApiReply::ok),
-            Route::Entitlement => self.entitlement(subject).await.map(ApiReply::ok),
+            Route::Entitlement => self.entitlement(subject, user).await.map(ApiReply::ok),
             Route::ListOrders => self.list(subject, &request).await.map(ApiReply::ok),
             Route::GetOrder(id) => self.get(subject, id).await.map(ApiReply::ok),
             Route::CreateOrder => self.create(subject, user, &mut request, events).await,
@@ -143,12 +144,33 @@ impl<'a> Orders<'a> {
         }))
     }
 
-    async fn entitlement(self, subject: Subject<'_>) -> ApiResult<Value> {
-        let current = Timeline::load(self.db, subject, self.now).await?.current;
+    async fn entitlement(self, subject: Subject<'_>, user: &VerifiedUser) -> ApiResult<Value> {
+        let (current, assigned) = if subject.owner.kind == OwnerKind::Tenant {
+            let [timeline, seat] = storage::batch_read(
+                self.db,
+                [
+                    Timeline::read(self.db, &subject.bind(), self.now)?,
+                    seat_probe(self.db, subject.product, &subject.owner.id, &user.user_id)?,
+                ],
+            )
+            .await?;
+            let timeline = Timeline::from_rows(storage::rows(&timeline)?, self.now)?;
+            let assigned = storage::first_row::<Value>(&seat)?.is_some();
+            (timeline.current, assigned)
+        } else {
+            (
+                Timeline::load(self.db, subject, self.now).await?.current,
+                true,
+            )
+        };
+        let seat_assigned = current.is_some() && assigned;
         Ok(json!({
             "active": current.is_some(),
             "planId": current.as_ref().map(|period| &period.plan_id),
+            "planVersion": current.as_ref().map(|period| period.plan_version),
             "endsAt": current.as_ref().map(|period| period.ends_at),
+            "seatAssigned": seat_assigned,
+            "entitlements": current.as_ref().filter(|_| seat_assigned).map(|period| &period.entitlements),
         }))
     }
 

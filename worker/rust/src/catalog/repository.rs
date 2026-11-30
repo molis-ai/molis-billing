@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use worker::{D1Database, D1PreparedStatement};
 
 use crate::core::{
@@ -8,12 +8,40 @@ use crate::core::{
     storage::{db_result, prepare, rows},
 };
 
-const QUOTES: &str = "SELECT p.plan_id, p.current_version AS plan_version,
+// Catalog and subscription reads project the same immutable version columns.
+pub(crate) const ENTITLEMENTS: &str = "json_object(
+    'syncEnabled', json(CASE v.sync_enabled WHEN 1 THEN 'true' ELSE 'false' END),
+    'storageLimitBytes', v.storage_limit_bytes,
+    'historyRetentionDays', v.history_retention_days, 'seatLimit', v.seat_limit
+) AS entitlements";
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Entitlements {
+    sync_enabled: bool,
+    storage_limit_bytes: i64,
+    history_retention_days: i64,
+    seat_limit: Option<i64>,
+}
+
+pub(crate) fn decode_entitlements<'de, D>(deserializer: D) -> Result<Entitlements, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let encoded = String::deserialize(deserializer)?;
+    serde_json::from_str(&encoded).map_err(de::Error::custom)
+}
+
+fn quotes() -> String {
+    format!(
+        "SELECT p.plan_id, p.current_version AS plan_version,
     p.product, p.owner_kind, v.name, v.currency, v.monthly_price_minor,
-    v.yearly_price_minor, v.monthly_credits, p.sale_status
+    v.yearly_price_minor, v.monthly_credits, p.sale_status, {ENTITLEMENTS}
     FROM billing_plan p JOIN billing_plan_version v
       ON v.plan_id = p.plan_id AND v.plan_version = p.current_version
-    WHERE p.product = ? AND p.owner_kind = ?";
+    WHERE p.product = ? AND p.owner_kind = ?"
+    )
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all(serialize = "camelCase"))]
@@ -27,6 +55,8 @@ pub(crate) struct Quote {
     pub(crate) monthly_price_minor: i64,
     pub(crate) yearly_price_minor: i64,
     pub(crate) monthly_credits: i64,
+    #[serde(deserialize_with = "decode_entitlements")]
+    entitlements: Entitlements,
     #[serde(skip_serializing)]
     sale_status: String,
 }
@@ -47,7 +77,10 @@ pub(crate) async fn list_plans(
 ) -> ApiResult<Vec<Quote>> {
     let plans = prepare(
         db,
-        &format!("{QUOTES} AND p.sale_status = 'ON_SALE' ORDER BY p.plan_id"),
+        &format!(
+            "{} AND p.sale_status = 'ON_SALE' ORDER BY p.plan_id",
+            quotes()
+        ),
         &[product.into(), owner_kind.as_str().into()],
     )?;
     rows(&db_result(plans.all().await)?)
@@ -74,7 +107,7 @@ pub(crate) fn read_quote(
 ) -> ApiResult<D1PreparedStatement> {
     prepare(
         db,
-        &format!("{QUOTES} AND p.plan_id = ?"),
+        &format!("{} AND p.plan_id = ?", quotes()),
         &[product.into(), owner_kind.as_str().into(), plan_id.into()],
     )
 }

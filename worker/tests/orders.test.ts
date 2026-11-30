@@ -840,7 +840,7 @@ if (process.env.BILLING_ORDER_TEST_NO_MOCK === '1') {
     await f.db.batch([
       f.db
         .prepare(
-          `INSERT INTO billing_plan_version VALUES
+          `INSERT INTO billing_plan_version (plan_id,plan_version,product,owner_kind,name,currency,monthly_price_minor,yearly_price_minor,monthly_credits,created_at) VALUES
         (?, 2, 'WORK', 'USER', '新版', 'CNY', 1200, 12000, 125, ?)`,
         )
         .bind(personal, start + 1),

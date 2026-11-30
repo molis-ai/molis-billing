@@ -11,6 +11,7 @@ use crate::{
         logging::RequestEvents,
         storage::{self, CommitFailure, MAX_INTEGER, prepare},
     },
+    seats::{seat_guard, seat_probe},
 };
 
 use super::super::{
@@ -219,6 +220,8 @@ impl Write<'_> {
             None
         };
         let scope = self.usage.scope();
+        let requires_seat = scope.owner.kind == OwnerKind::Tenant
+            && matches!(operation, Operation::Hold(_) | Operation::Consume(_));
         for _ in 0..4 {
             let hold_id = match operation {
                 Operation::Settle(id, _) | Operation::Release(id) => Some(id),
@@ -249,6 +252,7 @@ impl Write<'_> {
                 hold,
                 held_period,
                 period,
+                seat,
             ] = storage::batch_read(
                 self.db,
                 [
@@ -260,6 +264,16 @@ impl Write<'_> {
                     read_hold(self.db, &scope, lookup_id)?,
                     held_period_read,
                     periods::read_period(self.db, &scope, at)?,
+                    if requires_seat {
+                        seat_probe(
+                            self.db,
+                            scope.product,
+                            &scope.owner.id,
+                            &self.usage.actor_user_id,
+                        )?
+                    } else {
+                        self.db.prepare("SELECT 1 AS present")
+                    },
                 ],
             )
             .await?;
@@ -294,6 +308,9 @@ impl Write<'_> {
                 && let Some(reply) = replay
             {
                 return Ok(reply);
+            }
+            if requires_seat && storage::first_row::<Value>(&seat)?.is_none() {
+                return Err(ApiError::SEAT_REQUIRED);
             }
             let held_period: Option<CreditPeriod> = storage::first_row(&held_period)?;
             let same_period = matches!(operation,Operation::Settle(_,seg) if held_period.as_ref().is_some_and(|period|seg.occurred_at<period.expires_at));
@@ -376,6 +393,17 @@ impl Write<'_> {
                 created_at: self.now,
             };
             let mut batch = mutation.statements;
+            if requires_seat {
+                batch.insert(
+                    0,
+                    seat_guard(
+                        self.db,
+                        scope.product,
+                        &scope.owner.id,
+                        &self.usage.actor_user_id,
+                    )?,
+                );
+            }
             batch.push(audit.prepare(self.db)?);
             if let Some(period_id) = &mutation.period_id {
                 batch.push(

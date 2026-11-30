@@ -178,7 +178,7 @@ test('A01 single baseline cold start, repeat initialization and exact order snap
       await db.batch([
         db
           .prepare(
-            `INSERT INTO billing_plan_version
+            `INSERT INTO billing_plan_version (plan_id,plan_version,product,owner_kind,name,currency,monthly_price_minor,yearly_price_minor,monthly_credits,created_at)
           VALUES (?, 2, 'WORK', 'USER', '新版', 'CNY', 1100, 11000, 110, ?)`,
           )
           .bind(personal, now),

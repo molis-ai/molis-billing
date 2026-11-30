@@ -87,6 +87,16 @@ async function testFixture(t: TestContext) {
   const caller = await runtime.getWorker('caller')
   await applySchema(db)
   await seedPlans(db)
+  for (const owner of [team, teamOther]) {
+    for (const actor of ['user-1', teammate]) {
+      await db
+        .prepare(
+          "INSERT INTO billing_team_seat(id,product,tenant_id,user_id,status,assigned_by,assigned_at) VALUES (?,'WORK',?,?,'ACTIVE','fixture',0)",
+        )
+        .bind(owner.id + '-' + actor, owner.id, actor)
+        .run()
+    }
+  }
   async function pending(id: string, owner = team, paidAt = first) {
     const personal = owner.kind === 'USER'
     const planId = personal ? 'work-personal-test' : 'work-team-test'
@@ -220,6 +230,53 @@ test('Disabled teams can finish an existing hold while reads and new usage prese
     ),
     [{ kind: 'RELEASE' }, { kind: 'SETTLE' }],
   )
+})
+
+test('team usage requires an active seat while an existing hold survives revocation', async (t) => {
+  const { call, buy, db } = await testFixture(t)
+  await buy('seat-credit-team')
+  const consume = { ...usage('unassigned', first, { actorUserId: 'no-seat' }), amount: 1 }
+  assert.equal((await call(internal + '/consume', first, consume)).error.code, 'SEAT_REQUIRED')
+  assert.equal(
+    (await call(internal + '/holds', first, { ...consume, expiresAt: first + 1_000 })).error.code,
+    'SEAT_REQUIRED',
+  )
+
+  const usageWithSeat = usage('assigned', first)
+  const holdRequest = { ...usageWithSeat, amount: 10, expiresAt: first + 10_000 }
+  const hold = await call(internal + '/holds', first, holdRequest, 'pre-revoke')
+  assert.equal(hold.status, 201)
+  await db
+    .prepare(
+      "UPDATE billing_team_seat SET status='REVOKED', revoked_reason='MANUAL', revoked_by='fixture', revoked_at=? WHERE tenant_id=? AND user_id='user-1'",
+    )
+    .bind(first + 1, team.id)
+    .run()
+  assert.equal(
+    (await call(internal + '/holds', first + 2, holdRequest, 'post-revoke')).error.code,
+    'SEAT_REQUIRED',
+  )
+  assert.equal(
+    (
+      await call(
+        internal + '/consume',
+        first + 2,
+        { ...usageWithSeat, amount: 1 },
+        'consume-post-revoke',
+      )
+    ).error.code,
+    'SEAT_REQUIRED',
+  )
+  const path = internal + '/holds/' + hold.data.hold.id
+  const settled = await call(path + '/settle', first + 2, {
+    ...usageWithSeat,
+    segments: [{ occurredAt: first + 2, amount: 4 }],
+  })
+  assert.equal(settled.status, 200)
+  assert.equal(settled.data.hold.settled, 4)
+  const released = await call(path + '/release', first + 2, usageWithSeat, 'release-post-revoke')
+  assert.equal(released.status, 200)
+  assert.equal(released.data.hold.released, 6)
 })
 
 test('A03 first month is atomic with payment and concurrent turnover has one grant and expiry', async (t) => {

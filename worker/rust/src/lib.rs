@@ -10,6 +10,7 @@ mod core;
 mod credit;
 mod maintenance;
 mod orders;
+mod seats;
 #[cfg(feature = "test-fixture")]
 mod testing;
 use worker::{Context, Env, Request, Response, Result, ScheduleContext, ScheduledEvent, event};
