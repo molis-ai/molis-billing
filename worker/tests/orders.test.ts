@@ -36,6 +36,7 @@ async function setup(t: TestContext, environment = 'test', withWebhookSecret = t
   const internal = randomBytes(32).toString('base64url')
   const signing = randomBytes(32).toString('base64url')
   let auditPermission = true
+  let tenantDisabled = false
   const auditChecks: (string | null)[] = []
   const runtime = startLocalRuntime({
     bindings: {
@@ -63,20 +64,18 @@ async function setup(t: TestContext, environment = 'test', withWebhookSecret = t
           return Response.json({ error: { code: 'FORBIDDEN' } }, { status: 403 })
         return Response.json({ data: { userId: actor, permission: 'AUDIT_READ' } })
       }
-      if (url.pathname === '/internal/v1/tenants/members/verify') {
-        assert.equal(actor, undefined)
-        const { tenantId } = await request.json()
-        return Response.json({ data: { tenantId, tenantStatus: 'ACTIVE', activeMembers: [] } })
-      }
       assert.equal(url.pathname, '/internal/v1/subjects/verify')
-      const { product, owner } = await request.json()
+      const { product, owner, allowDisabledTenant } = await request.json()
+      const disabled = owner.kind === 'TENANT' && tenantDisabled
+      if (disabled && !allowDisabledTenant)
+        return Response.json({ error: { code: 'TENANT_DISABLED' } }, { status: 403 })
       return Response.json({
         data: {
           userId: owner.kind === 'USER' ? 'user-fixture' : actor,
           role: owner.kind === 'USER' ? 'SELF' : actor === 'member' ? 'MEMBER' : 'ADMIN',
           owner: { kind: owner.kind, id: owner.id ?? 'user-fixture' },
           product,
-          ...(owner.kind === 'TENANT' && { tenantStatus: 'ACTIVE' }),
+          ...(owner.kind === 'TENANT' && { tenantStatus: disabled ? 'DISABLED' : 'ACTIVE' }),
         },
       })
     },
@@ -184,6 +183,7 @@ async function setup(t: TestContext, environment = 'test', withWebhookSecret = t
     internalHeaders,
     auditChecks,
     revokeAuditPermission: () => (auditPermission = false),
+    disableTenant: () => (tenantDisabled = true),
   }
 }
 
@@ -720,6 +720,35 @@ if (process.env.BILLING_ORDER_TEST_NO_MOCK === '1') {
       )
       assert.equal((await data(f.call('/subscriptions', { now: end, tenant }))).currentPeriod, null)
     }
+  })
+
+  test('signed payment and refund events for a disabled team reconcile exactly once', async (t) => {
+    const f = await setup(t)
+    const tenant = 'team-fixture'
+    const start = at('2027-06-12T07:30:00Z')
+    const now = at('2027-07-05T07:30:00Z')
+    const first = await data(f.create({ tenant, now: start }), 201)
+    await data(f.pay(first, { tenant, now: start }))
+    const renewal = await data(f.create({ tenant, now }), 201)
+    f.disableTenant()
+
+    const payment = f.event(renewal)
+    await error(f.create({ tenant, now }), 403, 'TENANT_DISABLED')
+    await error(f.pay(renewal, { tenant, now }), 403, 'TENANT_DISABLED')
+    await error(f.notify(payment, now, '0'.repeat(64)), 403, 'FORBIDDEN')
+    const paid = await data(f.notify(payment, now))
+    assert.equal(paid.status, 'PAID')
+    assert.ok(paid.servicePeriod.startsAt > now)
+    assert.deepEqual(await data(f.notify(payment, now)), paid)
+
+    const refund = f.event(paid, { eventId: 'refund.' + paid.id, kind: 'REFUND' })
+    await error(f.refund(paid, { tenant, now }), 403, 'TENANT_DISABLED')
+    await error(f.notify(refund, now, '0'.repeat(64)), 403, 'FORBIDDEN')
+    const refunded = await data(f.notify(refund, now))
+    assert.equal(refunded.status, 'REFUNDED')
+    assert.deepEqual(await data(f.notify(refund, now)), refunded)
+    assert.equal((await data(f.call('/orders/' + renewal.id, { tenant, now }))).status, 'REFUNDED')
+    assert.equal(await f.count('billing_payment_event'), 3)
   })
 
   test('A07 whole future refund shifts paid-through back, with strict start cutoff and stable event replay', async (t) => {

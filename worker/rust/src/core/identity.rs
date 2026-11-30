@@ -267,13 +267,11 @@ pub(crate) async fn authorize_platform_audit(
     Ok(())
 }
 
-/// Private billing operations have no user bearer. The actor comes from the
-/// trusted caller or the stored order. Current membership is needed for new usage.
-pub(crate) async fn require_active_tenant(
+/// New team usage requires current membership. The private caller supplies the actor.
+pub(crate) async fn require_active_tenant_member(
     env: &Env,
     tenant_id: &str,
     actor: &str,
-    require_membership: bool,
     request_id: &str,
 ) -> ApiResult<()> {
     let data = call_auth(
@@ -298,7 +296,7 @@ pub(crate) async fn require_active_tenant(
     if verified.tenant_status == TenantStatus::Disabled {
         return Err(ApiError::TENANT_DISABLED);
     }
-    if require_membership && verified.active_members.is_empty() {
+    if verified.active_members.is_empty() {
         return Err(ApiError::NOT_FOUND);
     }
     Ok(())

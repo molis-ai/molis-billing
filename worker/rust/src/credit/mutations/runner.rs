@@ -7,7 +7,7 @@ use crate::{
     core::{
         http::{ApiError, ApiReply, ApiResult, generated_id as new_id, read_json},
         idempotency::{self, Audit, RECEIPT_TTL_MS, ReceiptKey, Success},
-        identity::{OwnerKind, require_active_tenant},
+        identity::{OwnerKind, require_active_tenant_member},
         logging::RequestEvents,
         storage::{self, CommitFailure, MAX_INTEGER, prepare},
     },
@@ -65,7 +65,7 @@ pub(in crate::credit) async fn handle(
             if !(input.usage.occurred_at + 1..=MAX_INTEGER).contains(&input.expires_at) {
                 return Err(INVALID);
             }
-            authorize_team(context, &input.usage, true).await?;
+            authorize_new_team_usage(context, &input.usage).await?;
             make(&input.usage)
                 .run(Operation::Hold(&input), &body, None)
                 .await
@@ -74,7 +74,7 @@ pub(in crate::credit) async fn handle(
             let input: ConsumeRequest = parse(&body)?;
             input.usage.validate(now)?;
             check_amount(input.amount)?;
-            authorize_team(context, &input.usage, true).await?;
+            authorize_new_team_usage(context, &input.usage).await?;
             make(&input.usage)
                 .run(Operation::Consume(&input), &body, None)
                 .await
@@ -82,30 +82,23 @@ pub(in crate::credit) async fn handle(
         Route::SettleHold(id) => {
             let input: SettleRequest = parse(&body)?;
             input.usage.validate(now)?;
-            authorize_team(context, &input.usage, false).await?;
             make(&input.usage).settle(id, &input.segments, &body).await
         }
         Route::ReleaseHold(id) => {
             let usage: Usage = parse(&body)?;
             usage.validate(now)?;
-            authorize_team(context, &usage, false).await?;
             make(&usage).run(Operation::Release(id), &body, None).await
         }
         _ => Err(ApiError::NOT_FOUND),
     }
 }
 
-async fn authorize_team(
-    context: &RequestContext<'_>,
-    usage: &Usage,
-    require_membership: bool,
-) -> ApiResult<()> {
+async fn authorize_new_team_usage(context: &RequestContext<'_>, usage: &Usage) -> ApiResult<()> {
     if usage.owner.kind == OwnerKind::Tenant {
-        require_active_tenant(
+        require_active_tenant_member(
             context.env,
             &usage.owner.id,
             &usage.actor_user_id,
-            require_membership,
             context.request_id,
         )
         .await?;

@@ -22,7 +22,7 @@ Auth 的浏览器路由为 `/api/account/billing` 加下表路径。Billing 的�
 
 产品 Host、桌面端或 CLI 使用当前环境的中央 Bearer Token 访问 Billing 公网下的 `GET /api/v1/subscriptions`、`GET /api/v1/credits/balance`、`GET /api/v1/credits/ledger` 和 `POST /api/v1/entitlements/check`。Billing 对这些请求向 Auth 发送 `sessionScope: "ANY"`。订单、套餐管理、平台审计和 Credit 内部写入继续使用命名入口。公网入口拒绝携带内部共享密钥头的账务请求。
 
-团队停用后，当前 OWNER 和 ADMIN 可以读取订单及明细、订阅、余额和流水。读取余额时只读已入账的当前额度周期，到期后的周期由定时维护处理。普通成员收到 `403 TENANT_DISABLED`，离队或非成员收到 `404 NOT_FOUND`。购买、支付和退款要求团队当前为 ACTIVE。Billing v1 目前提供订单、支付与退款记录，独立发票尚无接口或数据模型。
+团队停用后，当前 OWNER 和 ADMIN 可以读取订单及明细、订阅、余额和流水。读取余额时只读已入账的当前额度周期，到期后的周期由定时维护处理。普通成员收到 `403 TENANT_DISABLED`，离队或非成员收到 `404 NOT_FOUND`。用户发起的购买、支付和退款要求团队当前为 ACTIVE。Billing v1 目前提供订单、支付与退款记录，独立发票尚无接口或数据模型。
 
 ### Auth 桥接
 
@@ -61,9 +61,9 @@ Billing 每页都向 Auth 复核会话和平台 `AUDIT_READ`。Auth 授权端须
 
 ### 后端账务与支付回调
 
-- 可信调用方经 Service Binding + 共享密钥调用 `POST /internal/v1/credits/holds`、`/internal/v1/credits/holds/:id/settle`、`/internal/v1/credits/holds/:id/release`、`/internal/v1/credits/consume`。Auth BFF 路由表不包含这些路径。每个请求带 `callingService`、`actorUserId`、`product`、`owner: {kind,id}`、`referenceId`、`occurredAt` 和幂等请求头。调用者对其产品操作及金额负责，账务模块复核主体、任务引用和余额。团队写入通过 Auth 成员核验检查团队当前为 ACTIVE，预扣和直扣同时检查操作者仍为活跃成员。结算与释放另以现有 hold 的调用者和任务范围校验为准。预扣/直扣携带 `amount`，预扣携带 `expiresAt`。内部写入要求 application/json，正文上限 16 KiB。每次结算最多 16 段。结算提交 `segments: [{occurredAt, amount}]`，释放定位原 hold 并释放剩余预留。预扣成功为 201，返回 data.hold。结算、释放、直扣成功为 200，返回 `data: {hold, settledSegments}`，直扣的 hold 为 null。Hold 的公共字段为 `{id, creditPeriodId, referenceId, status, amount, reserved, settled, released, expired, expiresAt}`。settledSegments 记录实际用量落账段，释放时为空。
+- 可信调用方经 Service Binding + 共享密钥调用 `POST /internal/v1/credits/holds`、`/internal/v1/credits/holds/:id/settle`、`/internal/v1/credits/holds/:id/release`、`/internal/v1/credits/consume`。Auth BFF 路由表不包含这些路径。每个请求带 `callingService`、`actorUserId`、`product`、`owner: {kind,id}`、`referenceId`、`occurredAt` 和幂等请求头。调用者对其产品操作及金额负责，账务模块复核主体、任务引用和余额。新建预扣和直扣通过 Auth 核对团队当前为 ACTIVE 且操作者仍为活跃成员。已有预扣即使在团队停用后也可以结算和释放，依据原预扣的账务主体、调用服务、操作者和任务引用校验。预扣/直扣携带 `amount`，预扣携带 `expiresAt`。内部写入要求 application/json，正文上限 16 KiB。每次结算最多 16 段。结算提交 `segments: [{occurredAt, amount}]`，释放定位原 hold 并释放剩余预留。预扣成功为 201，返回 data.hold。结算、释放、直扣成功为 200，返回 `data: {hold, settledSegments}`，直扣的 hold 为 null。Hold 的公共字段为 `{id, creditPeriodId, referenceId, status, amount, reserved, settled, released, expired, expiresAt}`。settledSegments 记录实际用量落账段，释放时为空。
 - 跨期结算第二段余额不足时，402 的 data 包含 `settledSegments` 和 `failedSegment`，各段至少包含 `occurredAt`、`amount`，成功段包含 ledgerId。旧段先独立提交，重试按已落账的段复用结果。
-- `POST /api/v1/webhooks/:provider` 由支付适配器校验原始请求签名，持久事件键为 `(provider, external_event_id)`，规范化摘要包含类型、提供方支付 ID、订单、金额和币种。确认与回调复用相同的履约结果。首次处理团队支付或退款事件前复核团队仍为 ACTIVE。已持久化的同一事件仍可返回原回执。持久事件冲突返回 409。
+- `POST /api/v1/webhooks/:provider` 由支付适配器校验原始请求签名，持久事件键为 `(provider, external_event_id)`，规范化摘要包含类型、提供方支付 ID、订单、金额和币种。确认与回调复用相同的履约结果。已验签的渠道支付或退款事件按订单与渠道合同处理，团队停用后也可入账。已持久化的同一事件仍可返回原回执。持久事件冲突返回 409。
 - 配置或响应异常统一映射为 `503 AUTH_UNAVAILABLE` 或 `503 BILLING_UNAVAILABLE`。非私有入口或错误内部密钥在 Billing 返回 404。账务响应由 `http::json_response` 统一添加 no-store 和安全响应头。运行探针保留既有响应。
 
 ## Billing 模块

@@ -9,7 +9,7 @@ use crate::{
     core::{
         http::{ApiError, ApiReply, ApiResult, generated_id as new_id, valid_id},
         idempotency::{self, Audit, ReceiptKey},
-        identity::{OwnerKind, VerifiedUser, require_active_tenant},
+        identity::VerifiedUser,
         logging::{self, RequestEvents},
         storage::{self, CommitFailure, prepare},
     },
@@ -145,7 +145,6 @@ async fn receive_webhook(
                 write: None,
                 webhook: Some(&event),
             },
-            env,
             events,
         )
         .await;
@@ -224,7 +223,6 @@ impl Orders<'_> {
                 write: Some(&write),
                 webhook: None,
             },
-            env,
             events,
         )
         .await
@@ -234,7 +232,6 @@ impl Orders<'_> {
     async fn apply_event(
         self,
         input: PaymentInput<'_>,
-        env: &Env,
         events: RequestEvents<'_>,
     ) -> ApiResult<(ApiReply, bool)> {
         let request_id = events.id;
@@ -312,10 +309,6 @@ impl Orders<'_> {
             }
 
             let owner = order.owner();
-            if input.webhook.is_some() && owner.kind == OwnerKind::Tenant {
-                require_active_tenant(env, &owner.id, &order.actor_user_id, false, request_id)
-                    .await?;
-            }
             let product = order.product.clone();
             let subject = Subject {
                 product: &product,

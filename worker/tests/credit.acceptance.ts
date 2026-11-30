@@ -164,7 +164,7 @@ async function testFixture(t: TestContext) {
   }
 }
 
-test('Disabled team balance reads do not write and private credit operations fail closed', async (t) => {
+test('Disabled teams can finish an existing hold while reads and new usage preserve the ledger', async (t) => {
   const { call, buy, balance, ledger, rows, disableTenant } = await testFixture(t)
   await buy('disabled-team')
   const holdRequest = { ...usage('pending-job', first), amount: 10, expiresAt: next + 1_000 }
@@ -180,11 +180,6 @@ test('Disabled team balance reads do not write and private credit operations fai
   for (const [path, body] of [
     ['/holds', holdRequest],
     ['/consume', { ...usage('pending-job', first), amount: 1 }],
-    [
-      '/holds/' + hold + '/settle',
-      { ...usage('pending-job', first), segments: [{ occurredAt: first, amount: 1 }] },
-    ],
-    ['/holds/' + hold + '/release', usage('pending-job', first)],
   ] as const) {
     const reply = await call(internal + path, first, body, 'disabled-write')
     assert.equal(reply.status, 403)
@@ -192,6 +187,39 @@ test('Disabled team balance reads do not write and private credit operations fai
   }
   assert.deepEqual(await rows('SELECT * FROM billing_credit_ledger ORDER BY id'), before)
   assert.equal((await rows('SELECT id FROM billing_credit_period')).length, 1)
+  const settledAt = first + 5_000
+  const settlePath = internal + '/holds/' + hold + '/settle'
+  const releasePath = internal + '/holds/' + hold + '/release'
+  const finish = usage('pending-job', settledAt)
+  const settle = { ...finish, segments: [{ occurredAt: settledAt, amount: 4 }] }
+  const wrongService = await call(settlePath, settledAt, {
+    ...settle,
+    callingService: 'other-service',
+  })
+  assert.equal(wrongService.status, 404)
+  const wrongOwner = await call(releasePath, settledAt, { ...finish, owner: teamOther })
+  assert.equal(wrongOwner.status, 404)
+  const settled = await call(settlePath, settledAt, settle, 'in-flight-settle')
+  assert.equal(settled.status, 200)
+  assert.equal(settled.data.hold.settled, 4)
+  assert.equal(settled.data.hold.reserved, 6)
+  const replay = await call(settlePath, settledAt, settle, 'in-flight-settle')
+  assert.deepEqual(replay.data, settled.data)
+  const released = await call(releasePath, settledAt, finish, 'in-flight-release')
+  assert.equal(released.status, 200)
+  assert.equal(released.data.hold.status, 'CLOSED')
+  assert.equal(released.data.hold.released, 6)
+  assert.equal(released.data.hold.reserved, 0)
+  const final = await balance(settledAt)
+  assert.equal(final.data.available, 496)
+  assert.equal(final.data.consumed, 4)
+  assert.equal(final.data.reserved, 0)
+  assert.deepEqual(
+    await rows(
+      "SELECT kind FROM billing_credit_ledger WHERE kind IN ('SETTLE','RELEASE') ORDER BY kind",
+    ),
+    [{ kind: 'RELEASE' }, { kind: 'SETTLE' }],
+  )
 })
 
 test('A03 first month is atomic with payment and concurrent turnover has one grant and expiry', async (t) => {
