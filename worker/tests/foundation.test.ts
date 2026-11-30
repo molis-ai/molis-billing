@@ -21,11 +21,15 @@ async function assertError(response: Response, status: number, code: string) {
 }
 
 function authFixture() {
-  const calls: { path: string; requestId: string | null }[] = []
+  const calls: { path: string; requestId: string | null; body?: Record<string, unknown> }[] = []
   const fetch = async (request: Request) => {
     const url = new URL(request.url)
     const authorization = request.headers.get('Authorization')
-    calls.push({ path: url.pathname, requestId: request.headers.get('X-Request-Id') })
+    const call: (typeof calls)[number] = {
+      path: url.pathname,
+      requestId: request.headers.get('X-Request-Id'),
+    }
+    calls.push(call)
     if (
       url.origin !== 'https://auth.internal' ||
       request.method !== 'POST' ||
@@ -35,7 +39,14 @@ function authFixture() {
       return Response.json({ error: { code: 'FORBIDDEN' } }, { status: 403 })
     if (authorization === 'Bearer expired')
       return Response.json({ error: { code: 'SESSION_REVOKED', message: secret } }, { status: 401 })
-    if (authorization === 'Bearer disabled')
+    const body = await request.json()
+    call.body = body
+    const { product, owner, sessionScope, allowDisabledTenant } = body
+    const disabled =
+      authorization === 'Bearer disabled' ||
+      authorization === 'Bearer disabled-member' ||
+      authorization === 'Bearer disabled-owner'
+    if (disabled && !allowDisabledTenant)
       return Response.json({ error: { code: 'TENANT_DISABLED' } }, { status: 403 })
     if (authorization === 'Bearer redirect') return Response.redirect('https://invalid.example/')
     if (authorization === 'Bearer broken') return new Response('invalid')
@@ -43,7 +54,8 @@ function authFixture() {
       return Response.json({ error: { code: 'UNAUTHENTICATED' } }, { status: 401 })
     if (authorization === 'Bearer left')
       return Response.json({ error: { code: 'FORBIDDEN' } }, { status: 403 })
-    const { product, owner } = await request.json()
+    if (authorization === 'Bearer product' && sessionScope !== 'ANY')
+      return Response.json({ error: { code: 'FORBIDDEN' } }, { status: 403 })
     if (product !== 'WORK' || !owner)
       return Response.json({ error: { code: 'INVALID_REQUEST' } }, { status: 400 })
     if (owner.kind === 'USER' && owner.id !== undefined && owner.id !== 'user-1')
@@ -57,7 +69,14 @@ function authFixture() {
           id: authorization === 'Bearer wrong-subject' ? 'team-other' : (owner.id ?? 'user-1'),
         },
         role:
-          owner.kind === 'USER' ? 'SELF' : authorization === 'Bearer member' ? 'MEMBER' : 'ADMIN',
+          owner.kind === 'USER'
+            ? 'SELF'
+            : authorization.endsWith('member')
+              ? 'MEMBER'
+              : authorization.endsWith('owner')
+                ? 'OWNER'
+                : 'ADMIN',
+        ...(owner.kind === 'TENANT' && { tenantStatus: disabled ? 'DISABLED' : 'ACTIVE' }),
       },
     })
   }
@@ -159,7 +178,7 @@ test('A01 single baseline cold start, repeat initialization and exact order snap
       await db.batch([
         db
           .prepare(
-            `INSERT INTO billing_plan_version
+            `INSERT INTO billing_plan_version (plan_id,plan_version,product,owner_kind,name,currency,monthly_price_minor,yearly_price_minor,monthly_credits,created_at)
           VALUES (?, 2, 'WORK', 'USER', '新版', 'CNY', 1100, 11000, 110, ?)`,
           )
           .bind(personal, now),
@@ -278,6 +297,74 @@ test('Billing rejects public ingress and rechecks current Auth authority on priv
     await caller.fetch(origin + catalogPath + '?ownerKind=TENANT', { headers: billingHeaders() }),
     400,
     'INVALID_REQUEST',
+  )
+})
+
+test('disabled team history is manager-only and product clients get only their declared read routes', async (t) => {
+  const auth = authFixture()
+  const runtime = startLocalRuntime({
+    bindings: { MOLIS_ENVIRONMENT: 'test', MOLIS_INTERNAL_SECRET: secret },
+    auth: auth.fetch,
+  })
+  t.after(() => runtime.dispose())
+  const db = await runtime.getD1Database('DB', 'billing')
+  await applySchema(db)
+  const caller = await runtime.getWorker('caller')
+  const publicFetch = (path: string, init?: RequestInit) =>
+    runtime.dispatchFetch(origin + '/api/v1' + path, init)
+  const privateFetch = (path: string, credential: string, method = 'GET') =>
+    caller.fetch(origin + '/api/v1' + path + teamQuery, {
+      method,
+      headers: { ...billingHeaders(credential), 'Idempotency-Key': 'fixture-write' },
+    })
+
+  for (const path of ['/subscriptions', '/credits/balance', '/credits/ledger', '/orders']) {
+    for (const credential of ['disabled', 'disabled-owner']) {
+      const response = await privateFetch(path, credential)
+      assert.equal(response.status, 200)
+      assert.equal(auth.calls.at(-1)?.body?.allowDisabledTenant, true)
+      assert.equal(auth.calls.at(-1)?.body?.sessionScope, undefined)
+      await response.body?.cancel()
+    }
+    await assertError(await privateFetch(path, 'disabled-member'), 403, 'TENANT_DISABLED')
+  }
+  await assertError(await privateFetch('/orders/missing', 'disabled'), 404, 'NOT_FOUND')
+  for (const path of ['/orders', '/orders/order-1/refund', '/orders/order-1/mock-pay']) {
+    await assertError(await privateFetch(path, 'disabled', 'POST'), 403, 'TENANT_DISABLED')
+    assert.equal(auth.calls.at(-1)?.body?.allowDisabledTenant, undefined)
+  }
+  for (const path of [
+    '/subscriptions',
+    '/credits/balance',
+    '/credits/ledger',
+    '/entitlements/check',
+  ]) {
+    const method = path === '/entitlements/check' ? 'POST' : 'GET'
+    const response = await publicFetch(path + teamQuery, {
+      method,
+      headers: { Authorization: 'Bearer product' },
+    })
+    assert.equal(response.status, 200)
+    assert.equal(auth.calls.at(-1)?.body?.sessionScope, 'ANY')
+    await response.body?.cancel()
+  }
+  await assertError(await publicFetch('/subscriptions'), 401, 'UNAUTHENTICATED')
+  await assertError(
+    await publicFetch('/subscriptions', { headers: billingHeaders('product') }),
+    404,
+    'NOT_FOUND',
+  )
+  await assertError(
+    await publicFetch('/orders', { headers: { Authorization: 'Bearer product' } }),
+    404,
+    'NOT_FOUND',
+  )
+  await assertError(
+    await caller.fetch(origin + '/api/v1/subscriptions', {
+      headers: { Authorization: 'Bearer product' },
+    }),
+    404,
+    'NOT_FOUND',
   )
 })
 

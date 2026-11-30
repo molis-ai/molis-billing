@@ -13,7 +13,7 @@ use crate::{
     },
 };
 
-use super::{model::CreditScope, mutations, snapshot};
+use super::{model::CreditScope, mutations, periods, snapshot};
 
 pub(crate) async fn handle_user(
     route: &Route<'_>,
@@ -29,9 +29,12 @@ pub(crate) async fn handle_user(
     let data = match route {
         Route::CreditBalance => {
             let at = ctx.now;
-            let period =
+            let period = if user.tenant_disabled() {
+                periods::period_at(db, &scope, at).await?
+            } else {
                 snapshot::balance(db, &scope, at, RequestEvents::new(ctx.env, ctx.request_id))
-                    .await?;
+                    .await?
+            };
             json!({
                 "product": scope.product, "ownerKind": scope.owner.kind, "ownerId": scope.owner.id,
                 "available": period.as_ref().map_or(0, |row| row.available),
@@ -123,12 +126,5 @@ pub(crate) async fn handle_internal(
     {
         return Err(ApiError::NOT_FOUND);
     }
-    mutations::handle(
-        route,
-        request,
-        &ctx.db()?,
-        ctx.now,
-        RequestEvents::new(ctx.env, ctx.request_id),
-    )
-    .await
+    mutations::handle(route, request, ctx).await
 }

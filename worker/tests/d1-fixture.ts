@@ -30,6 +30,6 @@ export async function applySchema(db: Database) {
 }
 
 export async function seedPlans(db: Database) {
-  const statements = await sqlFile('seeds/local-test-plans.sql')
+  const statements = await sqlFile('tests/fixtures/plans.sql')
   await db.batch(statements.map((sql) => db.prepare(sql)))
 }

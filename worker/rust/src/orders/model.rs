@@ -6,6 +6,7 @@ use worker::{D1Database, D1PreparedStatement};
 
 use crate::{
     catalog::Quote,
+    catalog::{ENTITLEMENTS, Entitlements, decode_entitlements},
     core::{
         calendar::{self, Anchor, Interval, Period},
         http::{ApiError, ApiResult, generated_id as new_id},
@@ -234,7 +235,9 @@ pub(super) struct ServicePeriod {
     pub(crate) anchor_at: i64,
     pub(crate) billing_time_zone: String,
     pub(crate) plan_id: String,
-    plan_version: i64,
+    pub(crate) plan_version: i64,
+    #[serde(deserialize_with = "decode_entitlements")]
+    pub(crate) entitlements: Entitlements,
     plan_name: String,
     interval: Interval,
     monthly_credits: i64,
@@ -262,6 +265,7 @@ impl ServicePeriod {
             "startsAt": self.starts_at, "endsAt": self.ends_at,
             "planId": self.plan_id, "planVersion": self.plan_version, "planName": self.plan_name,
             "interval": self.interval, "monthlyCredits": self.monthly_credits,
+            "entitlements": self.entitlements,
         });
         if show_order_id {
             value["orderId"] = json!(self.order_id);
@@ -318,7 +322,7 @@ impl Timeline {
         values.push(integer(now)?);
         let query = format!("SELECT p.order_id, p.subscription_id, p.month_offset, p.month_count, p.starts_at,
                p.ends_at, s.anchor_at, s.billing_time_zone, o.plan_id, o.plan_version, v.name AS plan_name,
-               o.interval, o.monthly_credits
+               o.interval, o.monthly_credits, {ENTITLEMENTS}
             FROM billing_order_service_period p
             JOIN billing_subscription s ON s.id=p.subscription_id
             JOIN billing_order o ON o.id=p.order_id

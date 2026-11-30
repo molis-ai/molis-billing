@@ -21,21 +21,42 @@ const teamOther = { kind: 'TENANT', id: 'team-2' }
 const credentials = { 'X-Molis-Internal-Secret': secret }
 const query = (owner = team) => '?ownerKind=' + owner.kind + '&ownerId=' + owner.id
 
-function auth(request: Request) {
+async function auth(request: Request, tenantDisabled = false) {
   const token = request.headers.get('Authorization')
-  assert.equal(new URL(request.url).pathname, '/internal/v1/subjects/verify')
+  const path = new URL(request.url).pathname
   assert.equal(request.headers.get('X-Molis-Internal-Secret'), secret)
+  if (path === '/internal/v1/tenants/members/verify') {
+    assert.equal(token, null)
+    const { tenantId, userIds } = await request.json()
+    return Response.json({
+      data: {
+        tenantId,
+        tenantStatus: tenantDisabled ? 'DISABLED' : 'ACTIVE',
+        activeMembers: userIds.map((userId: string) => ({
+          userId,
+          membershipId: 'member-' + userId,
+          role: 'MEMBER',
+        })),
+      },
+    })
+  }
+  assert.equal(path, '/internal/v1/subjects/verify')
   if (token === 'Bearer left')
     return Response.json({ error: { code: 'FORBIDDEN' } }, { status: 403 })
-  return request.json().then(({ product, owner }) =>
-    Response.json({
-      data: {
-        userId: 'user-1',
-        product,
-        owner: { kind: owner.kind, id: owner.id ?? 'user-1' },
-        role: owner.kind === 'USER' ? 'SELF' : token === 'Bearer member' ? 'MEMBER' : 'ADMIN',
-      },
-    }),
+  return request.json().then(({ product, owner, allowDisabledTenant }) =>
+    tenantDisabled && owner.kind === 'TENANT' && !allowDisabledTenant
+      ? Response.json({ error: { code: 'TENANT_DISABLED' } }, { status: 403 })
+      : Response.json({
+          data: {
+            userId: 'user-1',
+            product,
+            owner: { kind: owner.kind, id: owner.id ?? 'user-1' },
+            role: owner.kind === 'USER' ? 'SELF' : token === 'Bearer member' ? 'MEMBER' : 'ADMIN',
+            ...(owner.kind === 'TENANT' && {
+              tenantStatus: tenantDisabled ? 'DISABLED' : 'ACTIVE',
+            }),
+          },
+        }),
   )
 }
 
@@ -52,19 +73,30 @@ function usage(referenceId: string, occurredAt: number, overrides = {}) {
 }
 
 async function testFixture(t: TestContext) {
+  let tenantDisabled = false
   const runtime = startLocalRuntime({
     triggerHandlers: true,
     bindings: {
       MOLIS_ENVIRONMENT: 'test',
       MOLIS_INTERNAL_SECRET: secret,
     },
-    auth,
+    auth: (request: Request) => auth(request, tenantDisabled),
   })
   t.after(() => runtime.dispose())
   const db = await runtime.getD1Database('DB', 'billing')
   const caller = await runtime.getWorker('caller')
   await applySchema(db)
   await seedPlans(db)
+  for (const owner of [team, teamOther]) {
+    for (const actor of ['user-1', teammate]) {
+      await db
+        .prepare(
+          "INSERT INTO billing_team_seat(id,product,tenant_id,user_id,status,assigned_by,assigned_at) VALUES (?,'WORK',?,?,'ACTIVE','fixture',0)",
+        )
+        .bind(owner.id + '-' + actor, owner.id, actor)
+        .run()
+    }
+  }
   async function pending(id: string, owner = team, paidAt = first) {
     const personal = owner.kind === 'USER'
     const planId = personal ? 'work-personal-test' : 'work-team-test'
@@ -126,8 +158,126 @@ async function testFixture(t: TestContext) {
   const ledger = (at: number, actor = 'admin', owner = team, page = '') =>
     call(user + '/ledger' + query(owner) + page, at, undefined, 'ledger', actor)
   const rows = async (sql: string) => (await db.prepare(sql).all()).results
-  return { runtime, caller, db, call, pending, buy, balance, ledger, rows }
+  return {
+    runtime,
+    caller,
+    db,
+    call,
+    pending,
+    buy,
+    balance,
+    ledger,
+    rows,
+    disableTenant: () => {
+      tenantDisabled = true
+    },
+  }
 }
+
+test('Disabled teams can finish an existing hold while reads and new usage preserve the ledger', async (t) => {
+  const { call, buy, balance, ledger, rows, disableTenant } = await testFixture(t)
+  await buy('disabled-team')
+  const holdRequest = { ...usage('pending-job', first), amount: 10, expiresAt: next + 1_000 }
+  const opened = await call(internal + '/holds', first, holdRequest, 'hold-while-active')
+  assert.equal(opened.status, 201)
+  const hold = opened.data.hold.id
+  const before = await rows('SELECT * FROM billing_credit_ledger ORDER BY id')
+  disableTenant()
+  assert.equal((await balance(first)).data.available, 490)
+  assert.equal((await balance(next)).data.available, 0)
+  assert.equal((await ledger(next)).status, 200)
+  assert.equal((await balance(next, 'member')).error.code, 'TENANT_DISABLED')
+  for (const [path, body] of [
+    ['/holds', holdRequest],
+    ['/consume', { ...usage('pending-job', first), amount: 1 }],
+  ] as const) {
+    const reply = await call(internal + path, first, body, 'disabled-write')
+    assert.equal(reply.status, 403)
+    assert.equal(reply.error.code, 'TENANT_DISABLED')
+  }
+  assert.deepEqual(await rows('SELECT * FROM billing_credit_ledger ORDER BY id'), before)
+  assert.equal((await rows('SELECT id FROM billing_credit_period')).length, 1)
+  const settledAt = first + 5_000
+  const settlePath = internal + '/holds/' + hold + '/settle'
+  const releasePath = internal + '/holds/' + hold + '/release'
+  const finish = usage('pending-job', settledAt)
+  const settle = { ...finish, segments: [{ occurredAt: settledAt, amount: 4 }] }
+  const wrongService = await call(settlePath, settledAt, {
+    ...settle,
+    callingService: 'other-service',
+  })
+  assert.equal(wrongService.status, 404)
+  const wrongOwner = await call(releasePath, settledAt, { ...finish, owner: teamOther })
+  assert.equal(wrongOwner.status, 404)
+  const settled = await call(settlePath, settledAt, settle, 'in-flight-settle')
+  assert.equal(settled.status, 200)
+  assert.equal(settled.data.hold.settled, 4)
+  assert.equal(settled.data.hold.reserved, 6)
+  const replay = await call(settlePath, settledAt, settle, 'in-flight-settle')
+  assert.deepEqual(replay.data, settled.data)
+  const released = await call(releasePath, settledAt, finish, 'in-flight-release')
+  assert.equal(released.status, 200)
+  assert.equal(released.data.hold.status, 'CLOSED')
+  assert.equal(released.data.hold.released, 6)
+  assert.equal(released.data.hold.reserved, 0)
+  const final = await balance(settledAt)
+  assert.equal(final.data.available, 496)
+  assert.equal(final.data.consumed, 4)
+  assert.equal(final.data.reserved, 0)
+  assert.deepEqual(
+    await rows(
+      "SELECT kind FROM billing_credit_ledger WHERE kind IN ('SETTLE','RELEASE') ORDER BY kind",
+    ),
+    [{ kind: 'RELEASE' }, { kind: 'SETTLE' }],
+  )
+})
+
+test('team usage requires an active seat while an existing hold survives revocation', async (t) => {
+  const { call, buy, db } = await testFixture(t)
+  await buy('seat-credit-team')
+  const consume = { ...usage('unassigned', first, { actorUserId: 'no-seat' }), amount: 1 }
+  assert.equal((await call(internal + '/consume', first, consume)).error.code, 'SEAT_REQUIRED')
+  assert.equal(
+    (await call(internal + '/holds', first, { ...consume, expiresAt: first + 1_000 })).error.code,
+    'SEAT_REQUIRED',
+  )
+
+  const usageWithSeat = usage('assigned', first)
+  const holdRequest = { ...usageWithSeat, amount: 10, expiresAt: first + 10_000 }
+  const hold = await call(internal + '/holds', first, holdRequest, 'pre-revoke')
+  assert.equal(hold.status, 201)
+  await db
+    .prepare(
+      "UPDATE billing_team_seat SET status='REVOKED', revoked_reason='MANUAL', revoked_by='fixture', revoked_at=? WHERE tenant_id=? AND user_id='user-1'",
+    )
+    .bind(first + 1, team.id)
+    .run()
+  assert.equal(
+    (await call(internal + '/holds', first + 2, holdRequest, 'post-revoke')).error.code,
+    'SEAT_REQUIRED',
+  )
+  assert.equal(
+    (
+      await call(
+        internal + '/consume',
+        first + 2,
+        { ...usageWithSeat, amount: 1 },
+        'consume-post-revoke',
+      )
+    ).error.code,
+    'SEAT_REQUIRED',
+  )
+  const path = internal + '/holds/' + hold.data.hold.id
+  const settled = await call(path + '/settle', first + 2, {
+    ...usageWithSeat,
+    segments: [{ occurredAt: first + 2, amount: 4 }],
+  })
+  assert.equal(settled.status, 200)
+  assert.equal(settled.data.hold.settled, 4)
+  const released = await call(path + '/release', first + 2, usageWithSeat, 'release-post-revoke')
+  assert.equal(released.status, 200)
+  assert.equal(released.data.hold.released, 6)
+})
 
 test('A03 first month is atomic with payment and concurrent turnover has one grant and expiry', async (t) => {
   const { call, pending, balance, rows } = await testFixture(t)

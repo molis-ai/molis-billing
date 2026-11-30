@@ -2,4 +2,7 @@
 
 mod repository;
 
-pub(crate) use repository::{Quote, find_quote, list_plans, read_quote, require_quote};
+pub(crate) use repository::{
+    ENTITLEMENTS, Entitlements, Quote, decode_entitlements, find_quote, list_plans, read_quote,
+    require_quote,
+};

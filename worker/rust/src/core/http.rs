@@ -33,6 +33,20 @@ impl ApiError {
         Self::new(402, "INSUFFICIENT_CREDITS", "Insufficient credits");
     pub(crate) const FORBIDDEN: Self = Self::new(403, "FORBIDDEN", "Access denied");
     pub(crate) const TENANT_DISABLED: Self = Self::new(403, "TENANT_DISABLED", "Tenant disabled");
+    pub(crate) const SEAT_REQUIRED: Self =
+        Self::new(403, "SEAT_REQUIRED", "A team seat is required");
+    pub(crate) const SUBSCRIPTION_REQUIRED: Self = Self::new(
+        409,
+        "SUBSCRIPTION_REQUIRED",
+        "An active team plan with seats is required",
+    );
+    pub(crate) const SEAT_ALREADY_ASSIGNED: Self = Self::new(
+        409,
+        "SEAT_ALREADY_ASSIGNED",
+        "The member already has a seat",
+    );
+    pub(crate) const SEAT_LIMIT_REACHED: Self =
+        Self::new(409, "SEAT_LIMIT_REACHED", "Team seat limit reached");
     pub(crate) const NOT_FOUND: Self = Self::new(404, "NOT_FOUND", "Resource not found");
     pub(crate) const ORDER_EXPIRED: Self = Self::new(409, "ORDER_EXPIRED", "Order expired");
     pub(crate) const RENEWAL_ALREADY_PURCHASED: Self = Self::new(

@@ -3,13 +3,15 @@ use serde_json::{Value, json};
 use worker::{D1Database, Request};
 
 use crate::{
-    app::Route,
+    app::{RequestContext, Route},
     core::{
         http::{ApiError, ApiReply, ApiResult, generated_id as new_id, read_json},
         idempotency::{self, Audit, RECEIPT_TTL_MS, ReceiptKey, Success},
+        identity::{OwnerKind, require_active_tenant_member},
         logging::RequestEvents,
         storage::{self, CommitFailure, MAX_INTEGER, prepare},
     },
+    seats::{seat_guard, seat_probe},
 };
 
 use super::super::{
@@ -41,15 +43,16 @@ pub(super) struct Write<'a> {
 pub(in crate::credit) async fn handle(
     route: &Route<'_>,
     mut request: Request,
-    db: &D1Database,
-    now: i64,
-    events: RequestEvents<'_>,
+    context: &RequestContext<'_>,
 ) -> ApiResult<ApiReply> {
+    let db = context.db()?;
+    let now = context.now;
+    let events = RequestEvents::new(context.env, context.request_id);
     let idempotency_key = idempotency::header(&request)?;
 
     let body: Value = read_json(&mut request).await?.ok_or(INVALID)?;
     let make = |usage| Write {
-        db,
+        db: &db,
         usage,
         idempotency_key: &idempotency_key,
         events,
@@ -63,6 +66,7 @@ pub(in crate::credit) async fn handle(
             if !(input.usage.occurred_at + 1..=MAX_INTEGER).contains(&input.expires_at) {
                 return Err(INVALID);
             }
+            authorize_new_team_usage(context, &input.usage).await?;
             make(&input.usage)
                 .run(Operation::Hold(&input), &body, None)
                 .await
@@ -71,6 +75,7 @@ pub(in crate::credit) async fn handle(
             let input: ConsumeRequest = parse(&body)?;
             input.usage.validate(now)?;
             check_amount(input.amount)?;
+            authorize_new_team_usage(context, &input.usage).await?;
             make(&input.usage)
                 .run(Operation::Consume(&input), &body, None)
                 .await
@@ -87,6 +92,19 @@ pub(in crate::credit) async fn handle(
         }
         _ => Err(ApiError::NOT_FOUND),
     }
+}
+
+async fn authorize_new_team_usage(context: &RequestContext<'_>, usage: &Usage) -> ApiResult<()> {
+    if usage.owner.kind == OwnerKind::Tenant {
+        require_active_tenant_member(
+            context.env,
+            &usage.owner.id,
+            &usage.actor_user_id,
+            context.request_id,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 fn parse<T: serde::de::DeserializeOwned>(body: &Value) -> ApiResult<T> {
@@ -202,6 +220,8 @@ impl Write<'_> {
             None
         };
         let scope = self.usage.scope();
+        let requires_seat = scope.owner.kind == OwnerKind::Tenant
+            && matches!(operation, Operation::Hold(_) | Operation::Consume(_));
         for _ in 0..4 {
             let hold_id = match operation {
                 Operation::Settle(id, _) | Operation::Release(id) => Some(id),
@@ -232,6 +252,7 @@ impl Write<'_> {
                 hold,
                 held_period,
                 period,
+                seat,
             ] = storage::batch_read(
                 self.db,
                 [
@@ -243,6 +264,16 @@ impl Write<'_> {
                     read_hold(self.db, &scope, lookup_id)?,
                     held_period_read,
                     periods::read_period(self.db, &scope, at)?,
+                    if requires_seat {
+                        seat_probe(
+                            self.db,
+                            scope.product,
+                            &scope.owner.id,
+                            &self.usage.actor_user_id,
+                        )?
+                    } else {
+                        self.db.prepare("SELECT 1 AS present")
+                    },
                 ],
             )
             .await?;
@@ -277,6 +308,9 @@ impl Write<'_> {
                 && let Some(reply) = replay
             {
                 return Ok(reply);
+            }
+            if requires_seat && storage::first_row::<Value>(&seat)?.is_none() {
+                return Err(ApiError::SEAT_REQUIRED);
             }
             let held_period: Option<CreditPeriod> = storage::first_row(&held_period)?;
             let same_period = matches!(operation,Operation::Settle(_,seg) if held_period.as_ref().is_some_and(|period|seg.occurred_at<period.expires_at));
@@ -359,6 +393,17 @@ impl Write<'_> {
                 created_at: self.now,
             };
             let mut batch = mutation.statements;
+            if requires_seat {
+                batch.insert(
+                    0,
+                    seat_guard(
+                        self.db,
+                        scope.product,
+                        &scope.owner.id,
+                        &self.usage.actor_user_id,
+                    )?,
+                );
+            }
             batch.push(audit.prepare(self.db)?);
             if let Some(period_id) = &mutation.period_id {
                 batch.push(

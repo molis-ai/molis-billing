@@ -1,5 +1,19 @@
 import BillingWorker from '../../build/index.js'
 
+const internalHeader = 'X-Molis-Internal-Secret'
+const productReads = new Set([
+  '/api/v1/subscriptions',
+  '/api/v1/credits/balance',
+  '/api/v1/credits/ledger',
+])
+
+function isProductRead(method, path) {
+  return (
+    (method === 'GET' && productReads.has(path)) ||
+    (method === 'POST' && path === '/api/v1/entitlements/check')
+  )
+}
+
 function isPublic(path) {
   return (
     path === '/api/v1/health' ||
@@ -54,9 +68,9 @@ export default class extends BillingWorker {
       env.MOLIS_ENVIRONMENT === 'dev' &&
       env.BILLING_ORIGIN === 'http://127.0.0.1:8788' &&
       url.origin === env.BILLING_ORIGIN
-    if (isPublic(url.pathname)) {
+    if (isPublic(url.pathname) || (isProductRead(request.method, url.pathname) && !local)) {
       // Auth's browser proxy uses this server-only header in local development, too.
-      if (request.headers.has('X-Molis-Internal-Secret')) return notFound(request, env, started)
+      if (request.headers.has(internalHeader)) return notFound(request, env, started)
     } else if (!local) {
       return notFound(request, env, started)
     }
@@ -67,7 +81,12 @@ export default class extends BillingWorker {
 export class BillingInternal extends BillingWorker {
   fetch(request) {
     const started = Date.now()
-    if (isPublic(new URL(request.url).pathname)) return notFound(request, this.env, started)
+    const { pathname } = new URL(request.url)
+    if (
+      isPublic(pathname) ||
+      (isProductRead(request.method, pathname) && !request.headers.has(internalHeader))
+    )
+      return notFound(request, this.env, started)
     return super.fetch(request)
   }
 }
