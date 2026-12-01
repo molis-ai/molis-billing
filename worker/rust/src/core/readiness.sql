@@ -12,4 +12,6 @@ SELECT
   EXISTS (SELECT request_id FROM billing_audit LIMIT 1) AS audit,
   EXISTS (SELECT expires_at FROM billing_idempotency_receipt LIMIT 1) AS receipts,
   EXISTS (SELECT failure FROM billing_write_guard LIMIT 1) AS write_guard,
-  EXISTS (SELECT 1 FROM sqlite_master WHERE type='index' AND name='billing_idempotency_route_scope') AS ok
+  (SELECT COUNT(*) = 3 FROM sqlite_schema WHERE type='index' AND name IN (
+    'billing_idempotency_route_scope', 'billing_team_seat_active_unique', 'billing_team_seat_tenant_active'
+  )) AS ok

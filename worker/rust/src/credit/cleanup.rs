@@ -14,9 +14,9 @@ use crate::{
 };
 
 use super::{
-    model::{CreditScope, Delta, LedgerEntry, SYSTEM},
-    mutations::{find_hold, update_period},
-    periods::{period_at, sync_until},
+    model::{CreditPeriod, CreditScope, Delta, LedgerEntry, SYSTEM},
+    mutations::{HoldRow, read_hold, update_period},
+    periods::{read_period, sync_until},
 };
 
 #[derive(Deserialize)]
@@ -92,13 +92,20 @@ pub(super) async fn release_due_holds(
             if storage::now() >= deadline {
                 return Ok(());
             }
-            let hold = find_hold(db, scope, &row.id).await?;
+            let [hold, period] = storage::batch_read(
+                db,
+                [
+                    read_hold(db, scope, &row.id)?,
+                    read_period(db, scope, row.occurred_at)?,
+                ],
+            )
+            .await?;
+            let hold = storage::first_row::<HoldRow>(&hold)?.ok_or(ApiError::NOT_FOUND)?;
             let mut updated = hold.snapshot();
             if updated.status != "OPEN" {
                 break;
             }
-            let period = period_at(db, scope, row.occurred_at)
-                .await?
+            let period = storage::first_row::<CreditPeriod>(&period)?
                 .ok_or(ApiError::BILLING_UNAVAILABLE)?;
             if period.id != updated.credit_period_id {
                 return Err(ApiError::BILLING_UNAVAILABLE);

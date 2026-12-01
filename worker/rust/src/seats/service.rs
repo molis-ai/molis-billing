@@ -1,5 +1,7 @@
 //! Seat reads, authorization, reconciliation, and idempotent admin mutations.
 
+use std::collections::HashSet;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 use worker::{D1Database, D1PreparedStatement, Request};
@@ -8,13 +10,13 @@ use crate::{
     app::{RequestContext, Route},
     core::{
         http::{ApiError, ApiReply, ApiResult, generated_id, read_json, valid_id},
-        idempotency::{self, Audit, RECEIPT_TTL_MS, ReceiptKey, Success},
-        identity::{Role, VerifiedUser, active_tenant_members, require_active_tenant_member},
+        idempotency::{self, Audit, RECEIPT_TTL_MS, Receipt, ReceiptKey, Success},
+        identity::{Role, VerifiedUser, active_tenant_members},
         storage::{self, CommitFailure, guard, integer, prepare},
     },
 };
 
-use super::repository::{Seat, Team};
+use super::repository::{Capacity, Seat, Team};
 
 const ASSIGN: &str = "billing.seat.assign";
 const REVOKE: &str = "billing.seat.revoke";
@@ -68,8 +70,8 @@ struct Seats<'a> {
 
 impl Seats<'_> {
     async fn summary(&self) -> ApiResult<ApiReply> {
-        let seats = self.list().await?;
-        let capacity = self.team.capacity(self.db, self.context.now).await?;
+        let (seats, capacity) = self.read_snapshot(self.context.now).await?;
+        let (seats, capacity) = self.current_snapshot(seats, capacity, None).await?;
         let used = seats.len();
         let assigned = seats.iter().any(|seat| seat.user_id == self.user.user_id);
         let items: Vec<_> = seats
@@ -83,28 +85,59 @@ impl Seats<'_> {
         })))
     }
 
-    async fn list(&self) -> ApiResult<Vec<Seat>> {
-        for _ in 0..3 {
-            let seats = self.team.list(self.db).await?;
-            if self.user.tenant_disabled() {
-                return Ok(seats);
+    async fn read_snapshot(&self, now: i64) -> ApiResult<(Vec<Seat>, Option<Capacity>)> {
+        let [seats, capacity] = storage::batch_read(
+            self.db,
+            [self.team.list(self.db)?, self.team.capacity(self.db, now)?],
+        )
+        .await?;
+        Ok((storage::rows(&seats)?, storage::first_row(&capacity)?))
+    }
+
+    async fn current_snapshot(
+        &self,
+        mut seats: Vec<Seat>,
+        mut capacity: Option<Capacity>,
+        target: Option<&str>,
+    ) -> ApiResult<(Vec<Seat>, Option<Capacity>)> {
+        if self.user.tenant_disabled() {
+            return Ok((seats, capacity));
+        }
+        for attempt in 0..3 {
+            let mut ids: Vec<_> = target.into_iter().collect();
+            ids.extend(seats.iter().filter_map(|seat| {
+                let user_id = seat.user_id.as_str();
+                (Some(user_id) != target).then_some(user_id)
+            }));
+            let mut active = HashSet::new();
+            for chunk in ids.chunks(200) {
+                active.extend(
+                    active_tenant_members(
+                        self.context.env,
+                        self.team.tenant_id,
+                        chunk,
+                        self.context.request_id,
+                    )
+                    .await?,
+                );
             }
-            let mut departed = Vec::new();
-            for chunk in seats.chunks(200) {
-                let ids: Vec<_> = chunk.iter().map(|seat| seat.user_id.as_str()).collect();
-                let members = active_tenant_members(
-                    self.context.env,
-                    self.team.tenant_id,
-                    &ids,
-                    self.context.request_id,
-                )
-                .await?;
-                departed.extend(chunk.iter().filter(|seat| !members.contains(&seat.user_id)));
-            }
+            let departed: Vec<_> = seats
+                .iter()
+                .filter(|seat| !active.contains(&seat.user_id))
+                .collect();
             if departed.is_empty() {
-                return Ok(seats);
+                if target.is_some_and(|id| !active.contains(id)) {
+                    return Err(ApiError::NOT_FOUND);
+                }
+                return Ok((seats, capacity));
             }
             self.reconcile(&departed).await?;
+            if target.is_some_and(|id| !active.contains(id)) {
+                return Err(ApiError::NOT_FOUND);
+            }
+            if attempt < 2 {
+                (seats, capacity) = self.read_snapshot(self.context.now).await?;
+            }
         }
         Err(ApiError::VERSION_CONFLICT)
     }
@@ -164,13 +197,38 @@ impl Seats<'_> {
         };
         let hash = key.request_hash(target, &Value::Null);
         let now = self.context.now;
-        if let Some(receipt) = key.lookup(self.db, now, &hash).await? {
-            return ApiReply::stored(receipt.response_status, &receipt.response_json);
-        }
         let prepared = if operation == ASSIGN {
-            self.assign(target).await
+            let [receipt, seats, capacity] = storage::batch_read(
+                self.db,
+                [
+                    key.read(self.db, now)?,
+                    self.team.list(self.db)?,
+                    self.team.capacity(self.db, now)?,
+                ],
+            )
+            .await?;
+            if let Some(receipt) = Receipt::verify(storage::first_row(&receipt)?, &hash)? {
+                return ApiReply::stored(receipt.response_status, &receipt.response_json);
+            }
+            self.assign(
+                target,
+                storage::rows(&seats)?,
+                storage::first_row(&capacity)?,
+            )
+            .await
         } else {
-            self.revoke(target).await
+            let [receipt, seat] = storage::batch_read(
+                self.db,
+                [
+                    key.read(self.db, now)?,
+                    self.team.find_active(self.db, target)?,
+                ],
+            )
+            .await?;
+            if let Some(receipt) = Receipt::verify(storage::first_row(&receipt)?, &hash)? {
+                return ApiReply::stored(receipt.response_status, &receipt.response_json);
+            }
+            self.revoke(storage::first_row(&seat)?)
         };
         let (mut writes, response) = match prepared {
             Ok(result) => result,
@@ -216,26 +274,22 @@ impl Seats<'_> {
                     return ApiReply::stored(receipt.response_status, &receipt.response_json);
                 }
                 if error == CommitFailure::GuardRejected && operation == ASSIGN {
-                    let seats = self.team.list(self.db).await?;
-                    self.check_capacity(&seats, target, self.commit_time())
-                        .await?;
+                    let (seats, capacity) = self.read_snapshot(self.commit_time()).await?;
+                    Self::check_capacity(&seats, target, capacity)?;
                 }
                 Err(error.into_api_error())
             }
         }
     }
 
-    async fn assign(&self, target: &str) -> ApiResult<(Vec<D1PreparedStatement>, ApiReply)> {
-        require_active_tenant_member(
-            self.context.env,
-            self.team.tenant_id,
-            target,
-            self.context.request_id,
-        )
-        .await?;
-        let seats = self.list().await?;
-        self.check_capacity(&seats, target, self.context.now)
-            .await?;
+    async fn assign(
+        &self,
+        target: &str,
+        seats: Vec<Seat>,
+        capacity: Option<Capacity>,
+    ) -> ApiResult<(Vec<D1PreparedStatement>, ApiReply)> {
+        let (seats, capacity) = self.current_snapshot(seats, capacity, Some(target)).await?;
+        Self::check_capacity(&seats, target, capacity)?;
         let seat = Seat {
             seat_id: generated_id(),
             user_id: target.into(),
@@ -259,11 +313,8 @@ impl Seats<'_> {
         Ok((writes, ApiReply::new(201, json!(seat))))
     }
 
-    async fn check_capacity(&self, seats: &[Seat], target: &str, at: i64) -> ApiResult<()> {
-        let limit = self
-            .team
-            .capacity(self.db, at)
-            .await?
+    fn check_capacity(seats: &[Seat], target: &str, capacity: Option<Capacity>) -> ApiResult<()> {
+        let limit = capacity
             .and_then(|plan| plan.seat_limit)
             .ok_or(ApiError::SUBSCRIPTION_REQUIRED)?;
         if seats.iter().any(|seat| seat.user_id == target) {
@@ -283,14 +334,8 @@ impl Seats<'_> {
         storage::now().max(self.context.now)
     }
 
-    async fn revoke(&self, target: &str) -> ApiResult<(Vec<D1PreparedStatement>, ApiReply)> {
-        let seat = self
-            .team
-            .list(self.db)
-            .await?
-            .into_iter()
-            .find(|seat| seat.user_id == target)
-            .ok_or(ApiError::NOT_FOUND)?;
+    fn revoke(&self, seat: Option<Seat>) -> ApiResult<(Vec<D1PreparedStatement>, ApiReply)> {
+        let seat = seat.ok_or(ApiError::NOT_FOUND)?;
         let at = self.context.now.max(seat.assigned_at);
         let writes = vec![
             guard(self.db,

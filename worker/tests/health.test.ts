@@ -45,6 +45,10 @@ test('readiness requires the single baseline on isolated D1', async (context) =>
   assert.equal((await empty.json()).error.code, 'NOT_READY')
   await applySchema(db)
   assert.equal((await probe()).status, 200)
+  await db.prepare('DROP INDEX billing_team_seat_tenant_active').run()
+  const partial = await probe()
+  assert.equal(partial.status, 503)
+  assert.equal((await partial.json()).error.code, 'NOT_READY')
 })
 
 test('a missing D1 binding fails readiness while the Worker stays healthy', async (context) => {

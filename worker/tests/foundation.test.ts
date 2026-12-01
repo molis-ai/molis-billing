@@ -511,3 +511,150 @@ test('credit hot paths and maintenance use bounded index searches on the baselin
     console.log('QUERY_PLAN', query, plan)
   }
 })
+
+test('Billing catalog, orders, seats, ledger and audit retain bounded query plans', async (t) => {
+  const runtime = startLocalRuntime()
+  t.after(() => runtime.dispose())
+  const db = await runtime.getD1Database('DB', 'billing')
+  await applySchema(db)
+  const { readFile } = await import('node:fs/promises')
+  const rust = async (file: string) =>
+    readFile(new URL('../rust/src/' + file, import.meta.url), 'utf8')
+  const [seats, seatService, orders, credit, audit, catalog, idem, payments] = await Promise.all(
+    [
+      'seats/repository.rs',
+      'seats/service.rs',
+      'orders/model.rs',
+      'credit/api.rs',
+      'audit/query.rs',
+      'catalog/repository.rs',
+      'core/idempotency.rs',
+      'orders/payments/processor.rs',
+    ].map(rust),
+  )
+  function sql(source: string, anchor: string) {
+    const start = source.indexOf('"' + anchor)
+    assert.notEqual(start, -1, anchor)
+    const end = source.indexOf('"', start + 1)
+    assert.ok(end > start, anchor)
+    return source.slice(start + 1, end)
+  }
+  const active = sql(seats, 'FROM billing_team_seat')
+  const capacity = sql(seats, 'FROM billing_order_service_period')
+  const order = sql(orders, 'SELECT o.*,')
+  const scoped = sql(orders, 'o.product=')
+  const ledger = sql(credit, 'SELECT id, kind,')
+  const paginated = sql(credit, ' ORDER BY created_at')
+  const claims: [string, string, unknown[], string, string?][] = [
+    [
+      'seats.list',
+      sql(seats, 'SELECT id AS seat_id').replace('{ACTIVE}', active),
+      ['WORK', 'team'],
+      'billing_team_seat_tenant_active',
+    ],
+    [
+      'seats.probe',
+      sql(
+        seats,
+        'SELECT id AS seat_id,user_id,assigned_by,assigned_at,version {ACTIVE} AND',
+      ).replace('{ACTIVE}', active),
+      ['WORK', 'team', 'person'],
+      'billing_team_seat_active_unique',
+    ],
+    [
+      'seats.capacity',
+      sql(seats, 'SELECT v.seat_limit {CAPACITY}').replace('{CAPACITY}', capacity),
+      ['WORK', 'team', 123],
+      'billing_service_period_active',
+    ],
+    [
+      'seats.reconcile_guard',
+      'SELECT ' + sql(seatService, '(SELECT COUNT(*) FROM billing_team_seat'),
+      ['WORK', 'team', '["seat"]', 1],
+      'billing_team_seat',
+    ],
+    [
+      'timeline.query',
+      sql(orders, 'SELECT p.order_id, p.subscription_id')
+        .replace('{ENTITLEMENTS}', 'v.seat_limit')
+        .replace('{scope}', 'p.product=? AND p.owner_kind=? AND p.owner_id=?'),
+      ['WORK', 'TENANT', 'team', 1],
+      'billing_service_period_active',
+    ],
+    [
+      'orders.list',
+      sql(orders, '{READ_ORDER} WHERE {SCOPED}{cursor}')
+        .replace('{READ_ORDER}', order)
+        .replace('{SCOPED}', scoped)
+        .replace('{cursor}', sql(orders, ' AND (o.created_at')),
+      ['WORK', 'USER', 'person', 1, 'order', 20],
+      'billing_order_page',
+    ],
+    [
+      'orders.pending_expired',
+      sql(orders, "{READ_ORDER} WHERE o.status='PENDING_PAYMENT'").replace('{READ_ORDER}', order),
+      [1, 20],
+      'billing_order_pending',
+    ],
+    [
+      'ledger.manager',
+      ledger + paginated,
+      ['WORK', 'TENANT', 'team', 20],
+      'billing_credit_ledger_page',
+    ],
+    [
+      'ledger.member',
+      ledger + sql(credit, ' AND actor_user_id=') + paginated,
+      ['WORK', 'TENANT', 'team', 'person', 20],
+      'billing_credit_ledger_actor_page',
+    ],
+    [
+      'audit.list',
+      sql(audit, 'SELECT id, calling_service') +
+        sql(audit, ' WHERE (created_at') +
+        sql(audit, ' ORDER BY created_at'),
+      [1, 'event', 20],
+      'billing_audit_page',
+    ],
+    [
+      'catalog.list',
+      sql(catalog, 'SELECT p.plan_id').replace('{ENTITLEMENTS}', 'v.seat_limit') +
+        sql(catalog, '{} AND p.sale_status').slice(2),
+      ['WORK', 'USER'],
+      'billing_plan_catalog',
+    ],
+    [
+      'idempotency.read',
+      sql(idem, 'SELECT COALESCE(own.request_hash')
+        .replace('{KEY_QUERY}', sql(idem, 'calling_service ='))
+        .replace('{OTHER_ROUTE}', sql(idem, 'SELECT 1 FROM billing_idempotency_receipt')),
+      ['svc', 'actor', 'op', 'WORK', 'TENANT', 'team', 'key', 1],
+      'billing_idempotency_route_scope',
+    ],
+    [
+      'payment_event.original',
+      sql(payments, 'SELECT response_json FROM billing_payment_event'),
+      ['provider', 'order', 'PAYMENT', 'payment'],
+      'billing_payment_event_original',
+    ],
+    [
+      'purge_expired',
+      sql(idem, 'DELETE FROM billing_idempotency_receipt WHERE rowid IN'),
+      [1, 20],
+      'billing_idempotency_expiry',
+    ],
+  ]
+  for (const [name, query, args, index, allowedSort] of claims) {
+    await t.test(name, async () => {
+      const result = await db
+        .prepare('EXPLAIN QUERY PLAN ' + query)
+        .bind(...args)
+        .all()
+      const plan = result.results.map((row) => row.detail).join('\n')
+      console.log('QUERY_PLAN', name, plan)
+      assert.ok(plan.includes(index), plan)
+      assert.doesNotMatch(plan, /SCAN (?:billing_\w+|[opsv]\b)/)
+      if (!allowedSort) assert.doesNotMatch(plan, /TEMP B-TREE/)
+    })
+  }
+})

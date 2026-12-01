@@ -15,7 +15,7 @@ use crate::{
 };
 
 use super::super::{
-    model::{CreditPeriod, LedgerEntry, optional},
+    model::{CreditPeriod, LedgerEntry},
     periods::{self, sync_credit_periods},
     snapshot,
 };
@@ -232,17 +232,25 @@ impl Write<'_> {
                 _ => self.usage.occurred_at,
             };
             let [timeout, archive, grant] = snapshot::probes(self.db, &scope, self.now)?;
-            let lookup_id = hold_id.unwrap_or("");
-            let audit_read = prepare(
-                self.db,
-                "SELECT details_json FROM billing_audit WHERE id=?",
-                &[optional(durable_audit.as_deref())],
-            )?;
-            let held_period_read = prepare(
-                self.db, "SELECT p.* FROM billing_credit_period p JOIN billing_credit_hold h
-                      ON h.credit_period_id=p.id WHERE h.id=? AND h.product=? AND h.owner_kind=? AND h.owner_id=?",
-                &[lookup_id.into(),scope.product.into(),scope.owner.kind.as_str().into(),scope.owner.id.as_str().into()],
-            )?;
+            let audit_read = match durable_audit.as_deref() {
+                Some(id) => prepare(
+                    self.db,
+                    "SELECT details_json FROM billing_audit WHERE id=?",
+                    &[id.into()],
+                )?,
+                None => self.db.prepare("SELECT NULL WHERE 0"),
+            };
+            let (hold_read, held_period_read) = match hold_id {
+                Some(id) => (
+                    read_hold(self.db, &scope, id)?,
+                    prepare(
+                        self.db, "SELECT p.* FROM billing_credit_period p JOIN billing_credit_hold h
+                            ON h.credit_period_id=p.id WHERE h.id=? AND h.product=? AND h.owner_kind=? AND h.owner_id=?",
+                        &[id.into(),scope.product.into(),scope.owner.kind.as_str().into(),scope.owner.id.as_str().into()],
+                    )?,
+                ),
+                None => (self.db.prepare("SELECT NULL WHERE 0"), self.db.prepare("SELECT NULL WHERE 0")),
+            };
             let [
                 receipt,
                 audit,
@@ -261,7 +269,7 @@ impl Write<'_> {
                     timeout,
                     archive,
                     grant,
-                    read_hold(self.db, &scope, lookup_id)?,
+                    hold_read,
                     held_period_read,
                     periods::read_period(self.db, &scope, at)?,
                     if requires_seat {
