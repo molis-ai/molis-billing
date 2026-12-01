@@ -8,6 +8,9 @@ import { applySchema, seedPlans } from './d1-fixture.ts'
 test('steady-state requests use one D1 snapshot and one batch per mutation', async (t) => {
   const secret = randomBytes(32).toString('base64url')
   const signing = randomBytes(32).toString('base64url')
+  const actor = 'private-fixture-user'
+  const owner = { kind: 'TENANT', id: 'meter-team' }
+  const queries: string[][] = []
   const events = new EventEmitter()
   const entries: Record<string, unknown>[] = []
   const runtime = startLocalRuntime({
@@ -22,15 +25,32 @@ test('steady-state requests use one D1 snapshot and one batch per mutation', asy
       MOLIS_INTERNAL_SECRET: secret,
       MOLIS_MOCK_WEBHOOK_SECRET: signing,
     },
-    auth: () =>
-      Response.json({
+    auth: async (request: Request) => {
+      const path = new URL(request.url).pathname
+      const input = await request.json()
+      if (path.endsWith('/members/verify')) {
+        queries.push(input.userIds)
+        return Response.json({
+          data: {
+            tenantId: input.tenantId,
+            tenantStatus: 'ACTIVE',
+            activeMembers: input.userIds.map((userId: string) => ({ userId })),
+          },
+        })
+      }
+      if (path.endsWith('/audit/authorize'))
+        return Response.json({ data: { userId: actor, permission: 'AUDIT_READ' } })
+      const team = input.owner?.kind === 'TENANT'
+      return Response.json({
         data: {
-          userId: 'private-fixture-user',
-          owner: { kind: 'USER', id: 'private-fixture-user' },
+          userId: actor,
+          owner: team ? owner : { kind: 'USER', id: actor },
           product: 'WORK',
-          role: 'SELF',
+          role: team ? 'OWNER' : 'SELF',
+          ...(team && { tenantStatus: 'ACTIVE' }),
         },
-      }),
+      })
+    },
   })
   t.after(() => runtime.dispose())
   const caller = await runtime.getWorker('caller')
@@ -41,13 +61,14 @@ test('steady-state requests use one D1 snapshot and one batch per mutation', asy
   let key = 0
   const usedIds = new Map<string, string>()
   async function call(label: string, path: string, method: string, body?: object, reuse?: string) {
-    const writes = method === 'GET' || label === 'entitlement' || reuse ? 0 : 1
+    const writes = method === 'GET' || label.endsWith('entitlement') || reuse ? 0 : 1
     const headers: Record<string, string> = {
       'X-Molis-Internal-Secret': secret,
       'X-Test-Now': String(now),
       'Idempotency-Key': reuse ?? 'meter-' + ++key,
     }
-    if (!path.startsWith('/internal')) headers.Authorization = 'Bearer private-fixture-token'
+    if (!path.startsWith('/internal') || label === 'audit')
+      headers.Authorization = 'Bearer private-fixture-token'
     if (body) headers['Content-Type'] = 'application/json'
     const response = await caller.fetch('https://billing.internal' + path, {
       method,
@@ -148,6 +169,47 @@ test('steady-state requests use one D1 snapshot and one batch per mutation', asy
   })
   await call('release', credits + '/holds/' + hold.id + '/release', 'POST', usage)
 
+  const scope = '?ownerKind=TENANT&ownerId=' + owner.id
+  const teamOrder = await call('team-create', orders + scope, 'POST', {
+    planId: 'work-team-test',
+    interval: 'MONTH',
+  })
+  await call('team-pay', orders + '/' + teamOrder.id + '/mock-pay' + scope, 'POST')
+  await call('team-seats-empty', '/api/v1/seats' + scope, 'GET')
+  const withSeat = '/api/v1/seats' + scope
+  const initialSeatKey = 'meter-' + (key + 1)
+  await call('team-seat-assign', withSeat, 'POST', { userId: actor })
+  assert.deepEqual(queries.splice(0), [[actor]], 'only the affected IDs are verified')
+  await call('team-seat-assign-replay', withSeat, 'POST', { userId: actor }, initialSeatKey)
+  assert.deepEqual(queries.splice(0), [], 'idempotent replay skips member verification')
+  await call('team-seat-assign-existing', withSeat, 'POST', { userId: 'member-two' })
+  assert.deepEqual(
+    queries.splice(0),
+    [['member-two', actor]],
+    'target and active seats use one Auth request',
+  )
+  console.log('AUTH_SAMPLE seat-assign verify_members=1')
+  await call('team-seats', withSeat, 'GET')
+  await call('team-entitlement', '/api/v1/entitlements/check' + scope, 'POST')
+  const teamUsage = { ...usage, owner }
+  const teamHold = (
+    await call('team-hold', credits + '/holds', 'POST', {
+      ...teamUsage,
+      amount: 10,
+      expiresAt: now + 1000,
+    })
+  ).hold
+  await call('team-consume', credits + '/consume', 'POST', { ...teamUsage, amount: 1 })
+  await call('team-settle', credits + '/holds/' + teamHold.id + '/settle', 'POST', {
+    ...teamUsage,
+    segments: [{ occurredAt: now, amount: 2 }],
+  })
+  await call('team-release', credits + '/holds/' + teamHold.id + '/release', 'POST', teamUsage)
+  const revoke = '/api/v1/seats/' + actor + '/revoke' + scope
+  const revokeKey = 'meter-' + (key + 1)
+  await call('team-seat-revoke', revoke, 'POST', {})
+  await call('team-seat-revoke-replay', revoke, 'POST', {}, revokeKey)
+  await call('audit', '/internal/v1/audit-events', 'GET')
   const signal = AbortSignal.timeout(5000)
   while (
     !entries.some(

@@ -123,7 +123,7 @@ pub(in crate::credit) async fn find_hold(
         .ok_or(ApiError::NOT_FOUND)
 }
 
-pub(super) fn read_hold(
+pub(in crate::credit) fn read_hold(
     db: &D1Database,
     scope: &CreditScope<'_>,
     id: &str,

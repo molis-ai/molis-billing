@@ -6,7 +6,7 @@ use worker::{D1Database, D1PreparedStatement};
 
 use crate::core::{
     http::ApiResult,
-    storage::{db_result, guard, integer, prepare, rows},
+    storage::{guard, integer, prepare},
 };
 
 const ACTIVE: &str = "FROM billing_team_seat WHERE product=? AND tenant_id=? AND status='ACTIVE'";
@@ -17,7 +17,7 @@ const CAPACITY: &str = "FROM billing_order_service_period p
     JOIN billing_order o ON o.id=p.order_id AND o.status='PAID'
     JOIN billing_plan_version v ON (v.plan_id,v.plan_version)=(o.plan_id,o.plan_version)
     WHERE p.product=?1 AND p.owner_kind='TENANT' AND p.owner_id=?2 AND p.revoked_at IS NULL
-    AND p.starts_at <= (SELECT now FROM clock) AND p.ends_at > (SELECT now FROM clock)";
+    ";
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all(serialize = "camelCase"))]
@@ -44,30 +44,38 @@ impl Team<'_> {
         [self.product.into(), self.tenant_id.into()]
     }
 
-    pub(super) async fn list(&self, db: &D1Database) -> ApiResult<Vec<Seat>> {
-        let result = prepare(
+    pub(super) fn list(&self, db: &D1Database) -> ApiResult<D1PreparedStatement> {
+        prepare(
             db,
             &format!(
                 "SELECT id AS seat_id,user_id,assigned_by,assigned_at,version {ACTIVE}
-                      ORDER BY assigned_at DESC,id DESC"
+                 ORDER BY assigned_at DESC,id DESC"
             ),
             &self.values(),
-        )?
-        .all()
-        .await;
-        rows(&db_result(result)?)
+        )
     }
 
-    pub(super) async fn capacity(&self, db: &D1Database, now: i64) -> ApiResult<Option<Capacity>> {
+    pub(super) fn capacity(&self, db: &D1Database, now: i64) -> ApiResult<D1PreparedStatement> {
         let [product, tenant] = self.values();
-        db_result(
-            prepare(
-                db,
-                &format!("WITH clock(now) AS (SELECT ?3) SELECT v.seat_limit {CAPACITY} LIMIT 1"),
-                &[product, tenant, integer(now)?],
-            )?
-            .first(None)
-            .await,
+        prepare(
+            db,
+            &format!("SELECT v.seat_limit {CAPACITY} AND p.starts_at<=?3 AND p.ends_at>?3 LIMIT 1"),
+            &[product, tenant, integer(now)?],
+        )
+    }
+
+    pub(super) fn find_active(
+        &self,
+        db: &D1Database,
+        target: &str,
+    ) -> ApiResult<D1PreparedStatement> {
+        let [product, tenant] = self.values();
+        prepare(
+            db,
+            &format!(
+                "SELECT id AS seat_id,user_id,assigned_by,assigned_at,version {ACTIVE} AND user_id=?"
+            ),
+            &[product, tenant, target.into()],
         )
     }
 
@@ -83,7 +91,8 @@ impl Team<'_> {
             db,
             &format!(
                 "(WITH clock(now) AS (SELECT MAX(?3,{clock}))
-             SELECT v.seat_limit {CAPACITY} LIMIT 1) >
+             SELECT v.seat_limit {CAPACITY}
+             AND p.starts_at <= (SELECT now FROM clock) AND p.ends_at > (SELECT now FROM clock) LIMIT 1) >
              (SELECT COUNT(*) FROM billing_team_seat
               WHERE product=?1 AND tenant_id=?2 AND status='ACTIVE')
              AND NOT EXISTS (SELECT 1 FROM billing_team_seat
