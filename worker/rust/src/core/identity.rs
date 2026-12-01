@@ -1,6 +1,8 @@
 //! Identity comes from a fresh server-to-server Auth assertion for the specific subject.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::policy::{self, Grant, Role};
 use std::collections::HashSet;
 use subtle::ConstantTimeEq;
 use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
@@ -52,16 +54,6 @@ pub(crate) struct Owner {
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
-pub(crate) enum Role {
-    #[serde(rename = "SELF")]
-    Personal,
-    Owner,
-    Admin,
-    Member,
-}
-
-#[derive(Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
 enum TenantStatus {
     Active,
     Disabled,
@@ -73,36 +65,25 @@ pub(crate) struct VerifiedUser {
     pub(crate) user_id: String,
     pub(crate) product: String,
     pub(crate) owner: Owner,
-    pub(crate) role: Role,
+    role: Role,
     tenant_status: Option<TenantStatus>,
+    role_policy_version: Option<u64>,
+    #[serde(skip)]
+    pub(crate) self_only: bool,
+    #[serde(skip)]
+    pub(crate) can_read_orders: bool,
 }
 
 impl VerifiedUser {
     pub(crate) fn tenant_disabled(&self) -> bool {
         self.tenant_status == Some(TenantStatus::Disabled)
     }
-
-    pub(crate) fn ledger_actor_filter(&self) -> Option<&str> {
-        (self.role == Role::Member).then_some(&self.user_id)
-    }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(crate) enum UserAccess {
-    Active,
-    History,
-    OrderHistory,
-    Manage,
-}
-
-impl UserAccess {
-    fn allows_disabled_tenant(self) -> bool {
-        matches!(self, Self::History | Self::OrderHistory)
-    }
-
-    fn requires_manager(self) -> bool {
-        matches!(self, Self::OrderHistory | Self::Manage)
-    }
+    Policy(&'static str),
+    Entitlement,
 }
 
 pub(crate) enum SessionScope {
@@ -210,8 +191,8 @@ pub(crate) async fn authorize_user(
     if let Some(id) = &subject.owner_id {
         owner["id"] = json!(id);
     }
-    let allow_disabled_tenant =
-        subject.owner_kind == OwnerKind::Tenant && access.allows_disabled_tenant();
+    let allow_disabled_tenant = subject.owner_kind == OwnerKind::Tenant
+        && matches!(access, UserAccess::Policy(code) if policy::allows_disabled(code));
     let mut body = json!({ "product": subject.product, "owner": owner });
     if allow_disabled_tenant {
         body["allowDisabledTenant"] = json!(true);
@@ -220,7 +201,7 @@ pub(crate) async fn authorize_user(
         body["sessionScope"] = json!("ANY");
     }
     let data = call_auth(env, VERIFY_SUBJECT, &bearer(request)?, body, request_id).await?;
-    let verified: VerifiedUser =
+    let mut verified: VerifiedUser =
         serde_json::from_value(data).map_err(|_| ApiError::AUTH_UNAVAILABLE)?;
     if !valid_id(&verified.user_id)
         || !valid_id(&verified.owner.id)
@@ -235,11 +216,29 @@ pub(crate) async fn authorize_user(
     {
         return Err(ApiError::AUTH_UNAVAILABLE);
     }
-    if verified.tenant_disabled() && (!allow_disabled_tenant || verified.role == Role::Member) {
+    if verified.tenant_disabled()
+        && (!allow_disabled_tenant || !verified.role.can_read_disabled_tenant())
+    {
         return Err(ApiError::TENANT_DISABLED);
     }
-    if access.requires_manager() && verified.role == Role::Member {
-        return Err(ApiError::FORBIDDEN);
+    if let UserAccess::Policy(capability) = access {
+        match policy::effective_grant(
+            env,
+            request_id,
+            verified.role_policy_version,
+            verified.role,
+            capability,
+        )
+        .await
+        {
+            Grant::None => return Err(ApiError::FORBIDDEN),
+            Grant::SelfOnly => verified.self_only = verified.owner.kind == OwnerKind::Tenant,
+            Grant::All => {}
+        }
+        if capability == "subscription.read" {
+            verified.can_read_orders =
+                policy::cached_grant(verified.role, "order.read") == Grant::All;
+        }
     }
     Ok(verified)
 }
@@ -343,7 +342,7 @@ fn bearer(request: &Request) -> ApiResult<String> {
         .ok_or(ApiError::UNAUTHENTICATED)
 }
 
-async fn call_auth(
+pub(crate) async fn call_auth(
     env: &Env,
     path: &str,
     authorization: &str,
@@ -367,6 +366,7 @@ async fn call_auth(
                 json!(match path {
                     VERIFY_SUBJECT => "authorize_user",
                     VERIFY_MEMBERS => "verify_members",
+                    policy::POLICY_PATH => "load_role_policy",
                     _ => "authorize_platform_audit",
                 }),
             ),

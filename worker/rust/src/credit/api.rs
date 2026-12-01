@@ -48,7 +48,13 @@ pub(crate) async fn handle_user(
         }
         Route::CreditLedger => {
             let page = Page::from_request(request)?;
-            ledger(db, &scope, user.ledger_actor_filter(), page).await?
+            ledger(
+                db,
+                &scope,
+                user.self_only.then_some(user.user_id.as_str()),
+                page,
+            )
+            .await?
         }
         _ => return Err(ApiError::NOT_FOUND),
     };

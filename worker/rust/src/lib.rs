@@ -10,6 +10,7 @@ mod core;
 mod credit;
 mod maintenance;
 mod orders;
+mod policy;
 mod seats;
 #[cfg(feature = "test-fixture")]
 mod testing;

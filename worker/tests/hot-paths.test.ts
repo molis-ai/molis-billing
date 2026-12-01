@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHmac, randomBytes } from 'node:crypto'
 import { EventEmitter, once } from 'node:events'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { startLocalRuntime } from '../scripts/local-runtime.mjs'
 import { applySchema, seedPlans } from './d1-fixture.ts'
@@ -9,6 +10,17 @@ test('steady-state requests use one D1 snapshot and one batch per mutation', asy
   const secret = randomBytes(32).toString('base64url')
   const signing = randomBytes(32).toString('base64url')
   const actor = 'private-fixture-user'
+  let policyVersion = 0
+  let policyReads = 0
+  let policyReply: 'valid' | 'invalid' | 'unavailable' | 'timeout' = 'valid'
+  let adminOrder = 'ALL'
+  let teamRole = 'OWNER'
+  const dictionary = JSON.parse(
+    readFileSync(new URL('../rust/src/policy/role-policies.json', import.meta.url), 'utf8'),
+  )
+  const subscription = dictionary.find(
+    (scope: { scopeId: string }) => scope.scopeId === 'subscription-management',
+  )
   const owner = { kind: 'TENANT', id: 'meter-team' }
   const queries: string[][] = []
   const events = new EventEmitter()
@@ -27,6 +39,26 @@ test('steady-state requests use one D1 snapshot and one batch per mutation', asy
     },
     auth: async (request: Request) => {
       const path = new URL(request.url).pathname
+      if (path === '/internal/v1/role-policies/subscription-management') {
+        policyReads++
+        assert.equal(request.method, 'GET')
+        assert.equal(request.headers.get('Authorization'), null)
+        assert.equal(request.headers.get('X-Molis-Internal-Secret'), secret)
+        if (policyReply === 'unavailable') return new Response(null, { status: 503 })
+        if (policyReply === 'timeout') {
+          await new Promise((resolve) => setTimeout(resolve, 2200))
+          return new Response(null, { status: 503 })
+        }
+        const grants = Object.fromEntries(
+          subscription.capabilities.map((item: { code: string; defaults: object }) => [
+            item.code,
+            { ...item.defaults },
+          ]),
+        )
+        grants['order.manage'].ADMIN = adminOrder
+        if (policyReply === 'invalid') grants['order.manage'].MEMBER = 'ALL'
+        return Response.json({ data: { scopeId: subscription.scopeId, policyVersion, grants } })
+      }
       const input = await request.json()
       if (path.endsWith('/members/verify')) {
         queries.push(input.userIds)
@@ -46,7 +78,8 @@ test('steady-state requests use one D1 snapshot and one batch per mutation', asy
           userId: actor,
           owner: team ? owner : { kind: 'USER', id: actor },
           product: 'WORK',
-          role: team ? 'OWNER' : 'SELF',
+          role: team ? teamRole : 'SELF',
+          rolePolicyVersion: policyVersion,
           ...(team && { tenantStatus: 'ACTIVE' }),
         },
       })
@@ -210,6 +243,66 @@ test('steady-state requests use one D1 snapshot and one batch per mutation', asy
   await call('team-seat-revoke', revoke, 'POST', {})
   await call('team-seat-revoke-replay', revoke, 'POST', {}, revokeKey)
   await call('audit', '/internal/v1/audit-events', 'GET')
+  assert.equal(policyReads, 0, 'default-version hot paths never fetch policy')
+  teamRole = 'ADMIN'
+  const orderInput = { planId: 'work-team-test', interval: 'MONTH' }
+  async function expectOrderDenied() {
+    const response = await caller.fetch('https://billing.internal' + orders + scope, {
+      method: 'POST',
+      headers: {
+        'X-Molis-Internal-Secret': secret,
+        'X-Test-Now': String(now),
+        'Idempotency-Key': 'meter-' + ++key,
+        Authorization: 'Bearer private-fixture-token',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(orderInput),
+    })
+    assert.equal(response.status, 403)
+    assert.equal((await response.json()).error.code, 'FORBIDDEN')
+  }
+  policyVersion = 1
+  policyReply = 'unavailable'
+  await call('cold-default-fallback', orders + scope, 'POST', orderInput)
+  await call('cold-default-backoff', orders + scope, 'POST', orderInput)
+  assert.equal(policyReads, 1, 'cooldown holds the compiled defaults after a failed cold refresh')
+
+  policyVersion = 2
+  policyReply = 'valid'
+  adminOrder = 'NONE'
+  await expectOrderDenied()
+  await expectOrderDenied()
+  assert.equal(
+    policyReads,
+    2,
+    'a valid version is fetched once and applied to the triggering request',
+  )
+
+  policyVersion = 3
+  policyReply = 'invalid'
+  adminOrder = 'ALL'
+  await expectOrderDenied()
+  await expectOrderDenied()
+  assert.equal(
+    policyReads,
+    3,
+    'tampered grants neither replace the last policy nor cause immediate retries',
+  )
+
+  policyVersion = 4
+  policyReply = 'timeout'
+  await expectOrderDenied()
+  await expectOrderDenied()
+  assert.equal(policyReads, 4, 'timeout retains the last policy with backoff')
+
+  policyVersion = 5
+  policyReply = 'valid'
+  await call('restored-admin-order', orders + scope, 'POST', orderInput)
+  await call('stable-admin-order', orders + scope, 'POST', orderInput)
+  assert.equal(policyReads, 5)
+  policyVersion = 4
+  await call('stale-auth-hint', orders + scope, 'POST', orderInput)
+  assert.equal(policyReads, 5, 'a stale Auth isolate does not roll back current grants')
   const signal = AbortSignal.timeout(5000)
   while (
     !entries.some(
