@@ -4,8 +4,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use worker::Env;
 
-use super::contract::{Grant, Grants, Role, SUBSCRIPTION, definition, grant};
-use crate::core::{identity::call_auth, logging, storage};
+use super::{
+    model::Capability,
+    validate::{Grant, Grants, Role, SUBSCRIPTION, definition, grant},
+};
+use crate::core::{identity::fetch_role_policy, logging, storage};
 
 pub(crate) const POLICY_PATH: &str = "/internal/v1/role-policies/subscription-management";
 const RETRY_DELAY_MS: i64 = 15_000;
@@ -14,7 +17,7 @@ const MAX_VERSION: u64 = 9_007_199_254_740_991;
 struct Cache {
     version: u64,
     grants: Grants,
-    retry: Option<(u64, i64)>,
+    retry_after: i64,
 }
 
 impl Cache {
@@ -23,7 +26,7 @@ impl Cache {
             version: 0,
             grants: definition(SUBSCRIPTION)
                 .map_or_else(Grants::new, |scope| scope.default_grants()),
-            retry: None,
+            retry_after: 0,
         }
     }
 }
@@ -51,9 +54,9 @@ impl Published {
     }
 }
 
-pub(crate) fn allows_disabled(capability: &str) -> bool {
+pub(crate) fn allows_disabled(capability: Capability) -> bool {
     definition(SUBSCRIPTION)
-        .and_then(|scope| scope.capability(capability))
+        .and_then(|scope| scope.capability(capability.code()))
         .is_some_and(|item| item.allow_disabled)
 }
 
@@ -62,27 +65,27 @@ pub(crate) async fn effective_grant(
     request_id: &str,
     announced: Option<u64>,
     role: Role,
-    capability: &str,
+    capability: Capability,
+    now: i64,
 ) -> Grant {
     if let Some(version) = announced.filter(|&version| version <= MAX_VERSION)
-        && CACHE.with_borrow(|cache| {
-            version > cache.version
-                && cache
-                    .retry
-                    .is_none_or(|(failed, retry_at)| version > failed || storage::now() >= retry_at)
-        })
+        && CACHE.with_borrow(|cache| version > cache.version && now >= cache.retry_after)
     {
-        refresh(env, request_id, version).await;
+        refresh(env, request_id, version, now).await;
     }
     cached_grant(role, capability)
 }
 
-pub(crate) fn cached_grant(role: Role, capability: &str) -> Grant {
-    CACHE.with_borrow(|cache| grant(&cache.grants, role, capability))
+pub(crate) fn cached_grant(role: Role, capability: Capability) -> Grant {
+    CACHE.with_borrow(|cache| grant(&cache.grants, role, capability.code()))
 }
 
-async fn refresh(env: &Env, request_id: &str, version: u64) {
-    let response = call_auth(env, POLICY_PATH, "", Value::Null, request_id).await;
+async fn refresh(env: &Env, request_id: &str, version: u64, now: i64) {
+    let started = storage::now();
+    let previously_cached = CACHE.with_borrow(|cache| cache.version);
+    let response = fetch_role_policy(env, request_id, previously_cached).await;
+    // A 304 confirms the version in the request's ETag. It cannot supply grants
+    // for a newer announced version, so preserve the snapshot and retry later.
     let published = response
         .ok()
         .and_then(|data| Published::verified(data, version));
@@ -92,17 +95,11 @@ async fn refresh(env: &Env, request_id: &str, version: u64) {
             if policy.policy_version > cache.version {
                 cache.version = policy.policy_version;
                 cache.grants = policy.grants;
-                if cache
-                    .retry
-                    .is_some_and(|(failed, _)| failed <= cache.version)
-                {
-                    cache.retry = None;
-                }
+                cache.retry_after = 0;
             }
         } else if version > cache.version {
-            if cache.retry.is_none_or(|(failed, _)| failed <= version) {
-                cache.retry = Some((version, storage::now() + RETRY_DELAY_MS));
-            }
+            let elapsed = (storage::now() - started).max(0);
+            cache.retry_after = cache.retry_after.max(now + elapsed + RETRY_DELAY_MS);
             logging::event(
                 "billing.role_policy.refresh_failed",
                 logging::environment(env),

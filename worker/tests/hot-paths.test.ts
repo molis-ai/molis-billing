@@ -12,11 +12,12 @@ test('steady-state requests use one D1 snapshot and one batch per mutation', asy
   const actor = 'private-fixture-user'
   let policyVersion = 0
   let policyReads = 0
-  let policyReply: 'valid' | 'invalid' | 'unavailable' | 'timeout' = 'valid'
+  let policyReply: 'valid' | 'invalid' | 'unavailable' | 'timeout' | 'unchanged' = 'valid'
+  const policyTags: (string | null)[] = []
   let adminOrder = 'ALL'
   let teamRole = 'OWNER'
   const dictionary = JSON.parse(
-    readFileSync(new URL('../rust/src/policy/role-policies.json', import.meta.url), 'utf8'),
+    readFileSync(new URL('../rust/src/policy/defaults.json', import.meta.url), 'utf8'),
   )
   const subscription = dictionary.find(
     (scope: { scopeId: string }) => scope.scopeId === 'subscription-management',
@@ -41,6 +42,12 @@ test('steady-state requests use one D1 snapshot and one batch per mutation', asy
       const path = new URL(request.url).pathname
       if (path === '/internal/v1/role-policies/subscription-management') {
         policyReads++
+        const etag = request.headers.get('If-None-Match')
+        policyTags.push(etag)
+        if (policyReply === 'unchanged') {
+          assert.ok(etag)
+          return new Response(null, { status: 304, headers: { ETag: etag } })
+        }
         assert.equal(request.method, 'GET')
         assert.equal(request.headers.get('Authorization'), null)
         assert.equal(request.headers.get('X-Molis-Internal-Secret'), secret)
@@ -91,13 +98,14 @@ test('steady-state requests use one D1 snapshot and one batch per mutation', asy
   await applySchema(db)
   await seedPlans(db)
   const now = Date.UTC(2028, 0, 1)
+  let policyClock = now
   let key = 0
   const usedIds = new Map<string, string>()
   async function call(label: string, path: string, method: string, body?: object, reuse?: string) {
     const writes = method === 'GET' || label.endsWith('entitlement') || reuse ? 0 : 1
     const headers: Record<string, string> = {
       'X-Molis-Internal-Secret': secret,
-      'X-Test-Now': String(now),
+      'X-Test-Now': String(policyClock),
       'Idempotency-Key': reuse ?? 'meter-' + ++key,
     }
     if (!path.startsWith('/internal') || label === 'audit')
@@ -152,7 +160,7 @@ test('steady-state requests use one D1 snapshot and one batch per mutation', asy
     runtime.dispatchFetch('https://billing.internal/api/v1/webhooks/mock', {
       method: 'POST',
       headers: {
-        'X-Test-Now': String(now),
+        'X-Test-Now': String(policyClock),
         'X-Molis-Payment-Signature': createHmac('sha256', signing).update(payload).digest('hex'),
       },
       body: payload,
@@ -251,7 +259,7 @@ test('steady-state requests use one D1 snapshot and one batch per mutation', asy
       method: 'POST',
       headers: {
         'X-Molis-Internal-Secret': secret,
-        'X-Test-Now': String(now),
+        'X-Test-Now': String(policyClock),
         'Idempotency-Key': 'meter-' + ++key,
         Authorization: 'Bearer private-fixture-token',
         'Content-Type': 'application/json',
@@ -270,6 +278,9 @@ test('steady-state requests use one D1 snapshot and one batch per mutation', asy
   policyVersion = 2
   policyReply = 'valid'
   adminOrder = 'NONE'
+  await call('new-version-during-backoff', orders + scope, 'POST', orderInput)
+  assert.equal(policyReads, 1, 'a newer hint does not bypass the 15-second cooldown')
+  policyClock += 15_500
   await expectOrderDenied()
   await expectOrderDenied()
   assert.equal(
@@ -289,12 +300,14 @@ test('steady-state requests use one D1 snapshot and one batch per mutation', asy
     'tampered grants neither replace the last policy nor cause immediate retries',
   )
 
+  policyClock += 15_500
   policyVersion = 4
   policyReply = 'timeout'
   await expectOrderDenied()
   await expectOrderDenied()
   assert.equal(policyReads, 4, 'timeout retains the last policy with backoff')
 
+  policyClock += 17_500
   policyVersion = 5
   policyReply = 'valid'
   await call('restored-admin-order', orders + scope, 'POST', orderInput)
@@ -303,6 +316,18 @@ test('steady-state requests use one D1 snapshot and one batch per mutation', asy
   policyVersion = 4
   await call('stale-auth-hint', orders + scope, 'POST', orderInput)
   assert.equal(policyReads, 5, 'a stale Auth isolate does not roll back current grants')
+  assert.deepEqual(policyTags, ['"v0"', '"v0"', '"v2"', '"v2"', '"v2"'])
+  policyVersion = 6
+  policyReply = 'unchanged'
+  await call('unchanged-policy-fallback', orders + scope, 'POST', orderInput)
+  await call('unchanged-policy-backoff', orders + scope, 'POST', orderInput)
+  assert.equal(
+    policyReads,
+    6,
+    'a 304 preserves the existing policy and cools down a mismatched hint',
+  )
+  assert.equal(policyTags.at(-1), '"v5"')
+  console.log('POLICY_SAMPLE steady_fetches=0 changed_fetches=1 if_none_match=' + policyTags.at(-1))
   const signal = AbortSignal.timeout(5000)
   while (
     !entries.some(

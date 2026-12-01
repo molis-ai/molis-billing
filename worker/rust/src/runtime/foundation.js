@@ -80,7 +80,7 @@ export function requestId() {
   return crypto.randomUUID()
 }
 
-export async function authFetch(env, path, authorization, body, requestId) {
+export async function authFetch(env, path, authorization, body, requestId, etag) {
   const secret = env.MOLIS_INTERNAL_SECRET
   if (typeof secret !== 'string' || !/^[A-Za-z0-9_-]{43}$/u.test(secret))
     throw new Error('Auth transport unavailable')
@@ -100,6 +100,7 @@ export async function authFetch(env, path, authorization, body, requestId) {
       Accept: 'application/json',
       ...(authorization ? { Authorization: authorization } : {}),
       ...(!policy && { 'Content-Type': 'application/json' }),
+      ...(policy && etag && { 'If-None-Match': etag }),
       'X-Molis-Internal-Secret': secret,
       'X-Request-Id': requestId,
     },
@@ -115,6 +116,8 @@ export async function authFetch(env, path, authorization, body, requestId) {
   const fetchReply = async () => {
     const response = await (local ? fetch(request) : binding.fetch(request))
     signal.throwIfAborted()
+    if (policy && response.status === 304)
+      return JSON.stringify({ status: 304, etag: response.headers.get('ETag'), result: null })
     const contentType = response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase()
     if (contentType !== 'application/json' || (response.status >= 300 && response.status < 400))
       throw new Error('Invalid Auth response')

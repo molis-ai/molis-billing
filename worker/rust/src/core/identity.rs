@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::policy::{self, Grant, Role};
+use crate::policy::{self, Capability, Grant, Role};
 use std::collections::HashSet;
 use subtle::ConstantTimeEq;
 use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
@@ -27,6 +27,7 @@ extern "C" {
         authorization: &str,
         body: &str,
         request_id: &str,
+        etag: &str,
     ) -> Result<String, JsValue>;
 }
 
@@ -82,7 +83,7 @@ impl VerifiedUser {
 
 #[derive(Clone, Copy)]
 pub(crate) enum UserAccess {
-    Policy(&'static str),
+    Policy(Capability),
     Entitlement,
 }
 
@@ -186,6 +187,7 @@ pub(crate) async fn authorize_user(
     access: UserAccess,
     scope: SessionScope,
     request_id: &str,
+    now: i64,
 ) -> ApiResult<VerifiedUser> {
     let mut owner = json!({ "kind": subject.owner_kind });
     if let Some(id) = &subject.owner_id {
@@ -228,6 +230,7 @@ pub(crate) async fn authorize_user(
             verified.role_policy_version,
             verified.role,
             capability,
+            now,
         )
         .await
         {
@@ -235,9 +238,9 @@ pub(crate) async fn authorize_user(
             Grant::SelfOnly => verified.self_only = verified.owner.kind == OwnerKind::Tenant,
             Grant::All => {}
         }
-        if capability == "subscription.read" {
+        if capability == Capability::SubscriptionRead {
             verified.can_read_orders =
-                policy::cached_grant(verified.role, "order.read") == Grant::All;
+                policy::cached_grant(verified.role, Capability::OrderRead) == Grant::All;
         }
     }
     Ok(verified)
@@ -349,8 +352,36 @@ pub(crate) async fn call_auth(
     body: Value,
     request_id: &str,
 ) -> ApiResult<Value> {
+    call_auth_request(env, path, authorization, body, request_id, "").await
+}
+
+pub(crate) async fn fetch_role_policy(
+    env: &Env,
+    request_id: &str,
+    version: u64,
+) -> ApiResult<Value> {
+    let etag = format!("\"v{version}\"");
+    call_auth_request(env, policy::POLICY_PATH, "", Value::Null, request_id, &etag).await
+}
+
+async fn call_auth_request(
+    env: &Env,
+    path: &str,
+    authorization: &str,
+    body: Value,
+    request_id: &str,
+    etag: &str,
+) -> ApiResult<Value> {
     let started = storage::now();
-    let result = fetch_auth(env, path, authorization, &body.to_string(), request_id).await;
+    let result = fetch_auth(
+        env,
+        path,
+        authorization,
+        &body.to_string(),
+        request_id,
+        etag,
+    )
+    .await;
     let (status, error) = match &result {
         Ok((status, result)) => (*status, result.as_ref().err()),
         Err(error) => (error.status, Some(error)),
@@ -392,13 +423,17 @@ async fn fetch_auth(
     authorization: &str,
     body: &str,
     request_id: &str,
+    etag: &str,
 ) -> ApiResult<(u16, ApiResult<Value>)> {
-    let raw = auth_fetch(env.as_ref(), path, authorization, body, request_id)
+    let raw = auth_fetch(env.as_ref(), path, authorization, body, request_id, etag)
         .await
         .map_err(|_| ApiError::AUTH_UNAVAILABLE)?;
     let mut response: AuthResponse =
         serde_json::from_str(&raw).map_err(|_| ApiError::AUTH_UNAVAILABLE)?;
     let result = match (response.status, response.result["error"]["code"].as_str()) {
+        (304, None) if path == policy::POLICY_PATH && response.etag.as_deref() == Some(etag) => {
+            Ok(Value::Null)
+        }
         (200, None) if response.result["data"].is_object() => Ok(response.result["data"].take()),
         (401, Some("UNAUTHENTICATED")) => Err(ApiError::UNAUTHENTICATED),
         (401, Some("SESSION_EXPIRED" | "SESSION_REVOKED")) => Err(ApiError::SESSION_EXPIRED),
@@ -413,5 +448,6 @@ async fn fetch_auth(
 #[derive(Deserialize)]
 struct AuthResponse {
     status: u16,
+    etag: Option<String>,
     result: Value,
 }

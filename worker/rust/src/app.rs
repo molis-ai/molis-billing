@@ -1,3 +1,4 @@
+use crate::policy::Capability;
 use serde_json::{Value, json};
 use worker::{D1Database, Env, Method, Request, Response, Result};
 
@@ -58,16 +59,20 @@ impl Route<'_> {
     fn user_access(&self) -> Option<UserAccess> {
         match self {
             Self::Entitlement => Some(UserAccess::Entitlement),
-            Self::Catalog => Some(UserAccess::Policy("catalog.read")),
-            Self::Subscription => Some(UserAccess::Policy("subscription.read")),
-            Self::CreditBalance => Some(UserAccess::Policy("credit.balance.read")),
-            Self::CreditLedger => Some(UserAccess::Policy("credit.ledger.read")),
-            Self::ListSeats => Some(UserAccess::Policy("seat.read")),
-            Self::ListOrders | Self::GetOrder(_) => Some(UserAccess::Policy("order.read")),
-            Self::CreateOrder | Self::Refund(_) => Some(UserAccess::Policy("order.manage")),
-            Self::AssignSeat | Self::RevokeSeat(_) => Some(UserAccess::Policy("seat.manage")),
+            Self::Catalog => Some(UserAccess::Policy(Capability::CatalogRead)),
+            Self::Subscription => Some(UserAccess::Policy(Capability::SubscriptionRead)),
+            Self::CreditBalance => Some(UserAccess::Policy(Capability::CreditBalanceRead)),
+            Self::CreditLedger => Some(UserAccess::Policy(Capability::CreditLedgerRead)),
+            Self::ListSeats => Some(UserAccess::Policy(Capability::SeatRead)),
+            Self::ListOrders | Self::GetOrder(_) => Some(UserAccess::Policy(Capability::OrderRead)),
+            Self::CreateOrder | Self::Refund(_) => {
+                Some(UserAccess::Policy(Capability::OrderManage))
+            }
+            Self::AssignSeat | Self::RevokeSeat(_) => {
+                Some(UserAccess::Policy(Capability::SeatManage))
+            }
             #[cfg(feature = "mock-payment")]
-            Self::MockPay(_) => Some(UserAccess::Policy("order.manage")),
+            Self::MockPay(_) => Some(UserAccess::Policy(Capability::OrderManage)),
             _ => None,
         }
     }
@@ -358,6 +363,7 @@ async fn handle_user(
         access,
         scope,
         context.request_id,
+        context.now,
     )
     .await?;
     let db = context.db()?;
