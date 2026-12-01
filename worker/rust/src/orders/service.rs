@@ -131,7 +131,7 @@ impl<'a> Orders<'a> {
 
     async fn subscription(self, subject: Subject<'_>, user: &VerifiedUser) -> ApiResult<Value> {
         let timeline = Timeline::load(self.db, subject, self.now).await?;
-        let visible = user.ledger_actor_filter().is_none();
+        let visible = user.can_read_orders;
         let paid_through = timeline.future.as_ref().or(timeline.current.as_ref());
         Ok(json!({
             "product": subject.product,

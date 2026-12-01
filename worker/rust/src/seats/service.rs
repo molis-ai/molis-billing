@@ -11,7 +11,7 @@ use crate::{
     core::{
         http::{ApiError, ApiReply, ApiResult, generated_id, read_json, valid_id},
         idempotency::{self, Audit, RECEIPT_TTL_MS, Receipt, ReceiptKey, Success},
-        identity::{Role, VerifiedUser, active_tenant_members},
+        identity::{VerifiedUser, active_tenant_members},
         storage::{self, CommitFailure, guard, integer, prepare},
     },
 };
@@ -76,7 +76,7 @@ impl Seats<'_> {
         let assigned = seats.iter().any(|seat| seat.user_id == self.user.user_id);
         let items: Vec<_> = seats
             .into_iter()
-            .filter(|seat| self.user.role != Role::Member || seat.user_id == self.user.user_id)
+            .filter(|seat| !self.user.self_only || seat.user_id == self.user.user_id)
             .collect();
         Ok(ApiReply::ok(json!({
             "product": self.team.product, "ownerKind": "TENANT", "ownerId": self.team.tenant_id,

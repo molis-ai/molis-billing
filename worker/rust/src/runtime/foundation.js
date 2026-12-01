@@ -92,17 +92,18 @@ export async function authFetch(env, path, authorization, body, requestId) {
   // A membership assertion may include 200 pairs of bounded user and membership IDs.
   const maxResponseBytes = path === '/internal/v1/tenants/members/verify' ? 65_536 : 16_384
   const url = new URL(path, local ? 'http://127.0.0.1:8787' : 'https://auth.internal')
-  const signal = AbortSignal.timeout(10_000)
+  const policy = path === '/internal/v1/role-policies/subscription-management'
+  const signal = AbortSignal.timeout(policy ? 2_000 : 10_000)
   const request = new Request(url, {
-    method: 'POST',
+    method: policy ? 'GET' : 'POST',
     headers: {
       Accept: 'application/json',
       ...(authorization ? { Authorization: authorization } : {}),
-      'Content-Type': 'application/json',
+      ...(!policy && { 'Content-Type': 'application/json' }),
       'X-Molis-Internal-Secret': secret,
       'X-Request-Id': requestId,
     },
-    body,
+    body: policy ? undefined : body,
     redirect: 'manual',
     signal,
   })
