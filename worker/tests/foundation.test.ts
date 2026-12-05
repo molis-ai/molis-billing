@@ -56,13 +56,14 @@ function authFixture() {
       return Response.json({ error: { code: 'FORBIDDEN' } }, { status: 403 })
     if (authorization === 'Bearer product' && sessionScope !== 'ANY')
       return Response.json({ error: { code: 'FORBIDDEN' } }, { status: 403 })
-    if (product !== 'WORK' || !owner)
+    if (body.scopeId !== 'subscription-management' || product !== 'WORK' || !owner)
       return Response.json({ error: { code: 'INVALID_REQUEST' } }, { status: 400 })
     if (owner.kind === 'USER' && owner.id !== undefined && owner.id !== 'user-1')
       return Response.json({ error: { code: 'FORBIDDEN' } }, { status: 403 })
     return Response.json({
       data: {
         userId: 'user-1',
+        displayName: 'Example user',
         product,
         owner: {
           kind: owner.kind,
@@ -323,6 +324,7 @@ test('disabled team history is manager-only and product clients get only their d
       const response = await privateFetch(path, credential)
       assert.equal(response.status, 200)
       assert.equal(auth.calls.at(-1)?.body?.allowDisabledTenant, true)
+      assert.equal(auth.calls.at(-1)?.body?.scopeId, 'subscription-management')
       assert.equal(auth.calls.at(-1)?.body?.sessionScope, undefined)
       await response.body?.cancel()
     }
@@ -346,6 +348,7 @@ test('disabled team history is manager-only and product clients get only their d
     })
     assert.equal(response.status, 200)
     assert.equal(auth.calls.at(-1)?.body?.sessionScope, 'ANY')
+    assert.equal(auth.calls.at(-1)?.body?.scopeId, 'subscription-management')
     await response.body?.cancel()
   }
   await assertError(await publicFetch('/subscriptions'), 401, 'UNAUTHENTICATED')

@@ -32,7 +32,7 @@ Billing 使用 `AUTH` 绑定分别连接 `molis-auth-test`、`molis-auth-product
 
 | Auth 路由 | 请求 | 成功响应 |
 | --- | --- | --- |
-| `POST /internal/v1/subjects/verify` | 服务端 Bearer 和共享密钥。JSON `{product:"WORK",owner:{kind,id},sessionScope?,allowDisabledTenant?}`，USER 的 id 可省略 | `data.{userId,clientId,clientType,applicationId,isConsole,product,owner,role}`，团队另含 `tenantStatus` |
+| `POST /internal/v1/subjects/verify` | 服务端 Bearer 和共享密钥。JSON `{product:"WORK",scopeId:"subscription-management",owner:{kind,id},sessionScope?,allowDisabledTenant?}`，USER 的 id 可省略 | `data.{userId,displayName,clientId,clientType,applicationId,isConsole,product,owner,role,rolePolicyVersion?}`，团队另含 `tenantStatus` |
 | `POST /internal/v1/tenants/members/verify` | 私有绑定与共享密钥，JSON `{tenantId,userIds}`。服务端任务无 Bearer | `data.{tenantId,tenantStatus,activeMembers:[{userId,membershipId,role}]}` |
 
 `subjects/verify` 使用同一次 Auth 一致性读取验证会话与该主体，角色为 `SELF`（USER）或 `OWNER` / `ADMIN` / `MEMBER`（TENANT）。成功响应只用于本次操作。桥接不续活。团队历史接口发送 `allowDisabledTenant: true` 并核对团队状态与当前角色。Billing 在敏感写入和成功收据回放前都使用刚取得的验证结果。Auth 与 Billing 使用各自 D1，权限更新发生在验证返回与账务提交之间时，跨库当前请求无法原子撤回。下一次请求和回放重新验证。Billing 批次独立校验账务并发条件。

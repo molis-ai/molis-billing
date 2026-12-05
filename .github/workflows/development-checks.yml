@@ -30,6 +30,16 @@ jobs:
           node-version: 24.22.1
           cache: npm
           cache-dependency-path: worker/package-lock.json
+      - name: Read the Auth policy source at the reviewed revision
+        uses: actions/checkout@v6
+        with:
+          repository: molis-ai/auth
+          ref: 3f1f49a76c82a4f9fbfe3f0d994a5292327edb27
+          path: .auth-contract
+          sparse-checkout: contracts/unified-account
+          persist-credentials: false
+      - name: Verify the Auth-owned policy dictionary and Rust validator
+        run: node .auth-contract/contracts/unified-account/sync-billing-role-policy.mjs --check .
       - name: Install pinned dependencies and Rust tools
         run: npm run setup
       - name: Check formatting

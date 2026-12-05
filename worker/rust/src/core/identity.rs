@@ -195,7 +195,8 @@ pub(crate) async fn authorize_user(
     }
     let allow_disabled_tenant = subject.owner_kind == OwnerKind::Tenant
         && matches!(access, UserAccess::Policy(code) if policy::allows_disabled(code));
-    let mut body = json!({ "product": subject.product, "owner": owner });
+    let mut body =
+        json!({ "product": subject.product, "scopeId": policy::SUBSCRIPTION, "owner": owner });
     if allow_disabled_tenant {
         body["allowDisabledTenant"] = json!(true);
     }
