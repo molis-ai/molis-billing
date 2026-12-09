@@ -141,17 +141,19 @@ test('private seats enforce plan capacity, visibility, reconciliation, and publi
       scope = team,
       idempotency = 'seat-' + ++key,
       publicEntry = false,
+      at = now,
     }: {
       body?: object
       actor?: string
       scope?: string
       idempotency?: string
       publicEntry?: boolean
+      at?: number
     } = {},
   ) {
     const headers = {
       Authorization: 'Bearer ' + actor,
-      'X-Test-Now': String(now),
+      'X-Test-Now': String(at),
       ...(!publicEntry && { 'X-Molis-Internal-Secret': token }),
       ...(body && { 'Content-Type': 'application/json', 'Idempotency-Key': idempotency }),
     }
@@ -193,6 +195,7 @@ test('private seats enforce plan capacity, visibility, reconciliation, and publi
   await call('/orders/' + personal.id + '/mock-pay', 200, { scope: '', body: {} })
   const personalEntitlement = await call('/entitlements/check', 200, { scope: '', body: {} })
   assert.equal(personalEntitlement.seatAssigned, true)
+  assert.equal(Object.hasOwn(personalEntitlement, 'mySeatAssigned'), false)
   assert.equal(personalEntitlement.entitlements.seatLimit, null)
   const order = await call('/orders', 201, {
     body: { planId: 'work-team-starter', interval: 'MONTH' },
@@ -239,6 +242,7 @@ test('private seats enforce plan capacity, visibility, reconciliation, and publi
   const ownerAccess = await entitlement('owner')
   assert.equal(ownerAccess.active, true)
   assert.equal(ownerAccess.seatAssigned, true)
+  assert.equal(ownerAccess.mySeatAssigned, true)
   assert.equal(ownerAccess.planVersion, 1)
   assert.deepEqual(ownerAccess.entitlements, resources)
   assert.deepEqual(productScopes, ['ANY', 'ANY', 'ANY'])
@@ -284,6 +288,22 @@ test('private seats enforce plan capacity, visibility, reconciliation, and publi
       .first('n'),
     1,
   )
+
+  for (const [actor, retained] of [
+    ['owner', true],
+    ['member-a', false],
+  ] as const) {
+    const expired = await call('/entitlements/check', 200, {
+      actor,
+      body: {},
+      publicEntry: true,
+      at: periods.paidThroughAt + 1,
+    })
+    assert.equal(expired.active, false)
+    assert.equal(expired.seatAssigned, false)
+    assert.equal(expired.mySeatAssigned, retained)
+    assert.equal(expired.entitlements, null)
+  }
 
   disabled = true
   members.delete('member-c')
