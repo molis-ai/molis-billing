@@ -164,14 +164,19 @@ impl<'a> Orders<'a> {
             )
         };
         let seat_assigned = current.is_some() && assigned;
-        Ok(json!({
+        let mut data = json!({
             "active": current.is_some(),
             "planId": current.as_ref().map(|period| &period.plan_id),
             "planVersion": current.as_ref().map(|period| period.plan_version),
             "endsAt": current.as_ref().map(|period| period.ends_at),
             "seatAssigned": seat_assigned,
             "entitlements": current.as_ref().filter(|_| seat_assigned).map(|period| &period.entitlements),
-        }))
+        });
+        if subject.owner.kind == OwnerKind::Tenant {
+            // An expired period disables paid entitlements without revoking the caller's seat.
+            data["mySeatAssigned"] = json!(assigned);
+        }
+        Ok(data)
     }
 
     async fn create(
