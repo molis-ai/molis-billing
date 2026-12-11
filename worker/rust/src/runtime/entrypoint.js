@@ -82,9 +82,14 @@ export class BillingInternal extends BillingWorker {
   fetch(request) {
     const started = Date.now()
     const { pathname } = new URL(request.url)
+    // Product reads use the same bearer verification as the public entrypoint.
+    // Console reads still require the internal channel in the Rust handler.
+    const workRead =
+      (request.method === 'POST' && pathname === '/api/v1/entitlements/check') ||
+      (request.method === 'GET' && pathname === '/api/v1/credits/balance')
     if (
       isPublic(pathname) ||
-      (isProductRead(request.method, pathname) && !request.headers.has(internalHeader))
+      (isProductRead(request.method, pathname) && !workRead && !request.headers.has(internalHeader))
     )
       return notFound(request, this.env, started)
     return super.fetch(request)
