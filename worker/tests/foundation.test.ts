@@ -351,6 +351,20 @@ test('disabled team history is manager-only and product clients get only their d
     assert.equal(auth.calls.at(-1)?.body?.scopeId, 'subscription-management')
     await response.body?.cancel()
   }
+  for (const [path, method] of [
+    ['/credits/balance', 'GET'],
+    ['/entitlements/check', 'POST'],
+  ]) {
+    const url = origin + '/api/v1' + path + teamQuery
+    const response = await caller.fetch(url, {
+      method,
+      headers: { Authorization: 'Bearer product' },
+    })
+    assert.equal(response.status, 200)
+    assert.equal(auth.calls.at(-1)?.body?.sessionScope, 'ANY')
+    await response.body?.cancel()
+    await assertError(await caller.fetch(url, { method }), 401, 'UNAUTHENTICATED')
+  }
   await assertError(await publicFetch('/subscriptions'), 401, 'UNAUTHENTICATED')
   await assertError(
     await publicFetch('/subscriptions', { headers: billingHeaders('product') }),
