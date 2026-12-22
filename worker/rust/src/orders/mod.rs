@@ -2,6 +2,7 @@
 
 mod model;
 mod payments;
+mod revenue;
 mod service;
 
 pub(crate) use payments::webhook;

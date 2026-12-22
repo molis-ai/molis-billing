@@ -21,6 +21,7 @@ use super::super::{
 };
 use super::{
     abuse::{self, AbuseRow},
+    adjust_refund::AdjustRequest,
     cap_to_hold::CapRequest,
     holds::{HoldRow, find_hold, read_hold},
     renew,
@@ -109,6 +110,12 @@ pub(in crate::credit) async fn handle(
             let usage: Usage = parse(&body)?;
             usage.validate(now)?;
             make(&usage).run(Operation::Release(id), &body, None).await
+        }
+        Route::AdjustRefund => {
+            let input: AdjustRequest = parse(&body)?;
+            input.usage.validate(now)?;
+            input.validate()?;
+            make(&input.usage).adjust_refund(&input, &body).await
         }
         _ => Err(ApiError::NOT_FOUND),
     }

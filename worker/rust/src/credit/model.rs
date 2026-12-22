@@ -27,7 +27,7 @@ pub(super) fn optional(value: Option<&str>) -> JsValue {
     value.map_or(JsValue::NULL, JsValue::from_str)
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Delta {
     pub(super) granted: i128,
     pub(super) available: i128,

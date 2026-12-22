@@ -7,6 +7,7 @@ use crate::core::{
     http::{ApiError, ApiReply, ApiResult},
     idempotency,
     storage::{self, db_result, decimal, integer, prepare},
+    units::Amount,
 };
 
 use super::super::{model::Status, service::UserWrite};
@@ -102,14 +103,15 @@ impl<'a> PaymentEvent<'a> {
         db: &D1Database,
         reply: &ApiReply,
         audit_id: &str,
+        fee_minor: Amount,
         now: i64,
     ) -> ApiResult<D1PreparedStatement> {
         let event = self.event;
         prepare(
             db,
             "INSERT INTO billing_payment_event (provider, external_event_id, event_kind,
-            provider_payment_id, order_id, amount_minor, currency, request_hash, response_json,
-            audit_id, occurred_at, received_at) VALUES (?, ?, ?, ?, ?, CAST(? AS INTEGER), ?, ?, ?, ?, ?, ?)",
+            provider_payment_id, order_id, amount_minor, fee_minor, currency, request_hash, response_json,
+            audit_id, occurred_at, received_at) VALUES (?, ?, ?, ?, ?, CAST(? AS INTEGER), CAST(? AS INTEGER), ?, ?, ?, ?, ?, ?)",
             &[
                 self.provider.into(),
                 event.event_id.as_str().into(),
@@ -117,6 +119,7 @@ impl<'a> PaymentEvent<'a> {
                 event.payment_id.as_str().into(),
                 event.order_id.as_str().into(),
                 decimal(event.amount_minor),
+                decimal(fee_minor),
                 event.currency.as_str().into(),
                 self.hash.as_str().into(),
                 JsValue::from_str(&reply.body.to_string()),

@@ -110,7 +110,7 @@ Billing 每页都向 Auth 复核会话和平台 `AUDIT_READ`。Auth 授权端须
 
 ### 后端账务与支付回调
 
-- 可信调用方经 Service Binding + 共享密钥调用 `POST /internal/v1/credits/holds`、`/internal/v1/credits/holds/:id/renew`、`/internal/v1/credits/holds/:id/settle`、`/internal/v1/credits/holds/:id/release`、`/internal/v1/credits/consume`。Auth BFF 路由表不包含这些路径。每个请求带 `callingService`、`actorUserId`、`product`、`owner: {kind,id}`、`referenceId`、`occurredAt` 和幂等请求头。调用者对其产品操作及金额负责，账务模块复核主体、任务引用和余额。新建预扣和直扣通过 Auth 核对团队当前为 ACTIVE 且操作者仍为活跃成员，再在 D1 提交点校验活跃席位。缺少席位返回 403 `SEAT_REQUIRED`。已有预扣即使在团队停用后也可以结算、续期和释放，依据原预扣的账务主体、调用服务、操作者和任务引用校验。预扣/直扣携带 `amount`，预扣的 `expiresAt` 可选，缺省为服务端当前时间加 180,000ms。内部写入要求 application/json，正文上限 16 KiB。每次通用结算最多 16 段。结算提交 `segments: [{occurredAt, amount}]`，释放定位原 hold 并释放剩余预留。预扣成功为 201，返回 `data: {hold, remainingAvailable, abusePolicy}`；余额不足返回 402 `INSUFFICIENT_CREDITS`，`data.available` 为当前周期可用余额十进制字符串或 `"0"`。结算、释放、续期成功为 200，返回 `data: {hold, settledSegments}`，直扣的 hold 为 null。Hold 的公共字段为 `{id, creditPeriodId, referenceId, status, amount, reserved, settled, released, expired, expiresAt, renewCount}`。settledSegments 记录实际用量落账段，释放与续期时为空。
+- 可信调用方经 Service Binding + 共享密钥调用 `POST /internal/v1/credits/holds`、`/internal/v1/credits/holds/:id/renew`、`/internal/v1/credits/holds/:id/settle`、`/internal/v1/credits/holds/:id/release`、`/internal/v1/credits/consume`、`/internal/v1/credits/adjust-refund`。Auth BFF 路由表不包含这些路径。每个请求带 `callingService`、`actorUserId`、`product`、`owner: {kind,id}`、`referenceId`、`occurredAt` 和幂等请求头。调用者对其产品操作及金额负责，账务模块复核主体、任务引用和余额。新建预扣和直扣通过 Auth 核对团队当前为 ACTIVE 且操作者仍为活跃成员，再在 D1 提交点校验活跃席位。缺少席位返回 403 `SEAT_REQUIRED`。已有预扣即使在团队停用后也可以结算、续期和释放，依据原预扣的账务主体、调用服务、操作者和任务引用校验。预扣/直扣携带 `amount`，预扣的 `expiresAt` 可选，缺省为服务端当前时间加 180,000ms。内部写入要求 application/json，正文上限 16 KiB。每次通用结算最多 16 段。结算提交 `segments: [{occurredAt, amount}]`，释放定位原 hold 并释放剩余预留。预扣成功为 201，返回 `data: {hold, remainingAvailable, abusePolicy}`；余额不足返回 402 `INSUFFICIENT_CREDITS`，`data.available` 为当前周期可用余额十进制字符串或 `"0"`。结算、释放、续期成功为 200，返回 `data: {hold, settledSegments}`，直扣的 hold 为 null。Hold 的公共字段为 `{id, creditPeriodId, referenceId, status, amount, reserved, settled, released, expired, expiresAt, renewCount}`。settledSegments 记录实际用量落账段，释放与续期时为空。
 
 ### AI 预扣续期、单次封顶结案与防刷
 
@@ -124,6 +124,15 @@ Billing 每页都向 Auth 复核会话和平台 `AUDIT_READ`。Auth 授权端须
 - 防刷状态按 `(owner_kind, owner_id, actor_user_id)` 唯一记录，按 Asia/Shanghai 自然日累计 `day_key` 与 `dailyRiskMicroCny`。`attribution = PLATFORM_FAULT` 完全不计入且不清除连续计数；其他调用中，异常断流（`abortRiskMicroCny > 0`，或 `USER` 归因搭配 `FALLBACK_ESTIMATE`/`PARTIAL_OFFICIAL`）使 `consecutiveAborts` 加 1 并累加当日风险，正常完整调用清零 `consecutiveAborts`；跨日重置当日风险。`consecutiveAborts >= 3` 或 `dailyRiskMicroCny >= 1,000,000` 时置为 `LIMITED` / `FORCE_NON_STREAM_AND_CAP_INPUT` 并记录触发时间与原因。预扣响应中的 `abusePolicy` 取当前策略，缺省为 `NORMAL`。
 - 跨期结算第二段余额不足时，402 的 data 包含 `settledSegments` 和 `failedSegment`，各段至少包含 `occurredAt`、`amount`，成功段包含 ledgerId。旧段先独立提交，重试按已落账的段复用结果。
 - `POST /api/v1/webhooks/:provider` 由支付适配器校验原始请求签名，持久事件键为 `(provider, external_event_id)`，规范化摘要包含类型、提供方支付 ID、订单、金额和币种。确认与回调复用相同的履约结果。已验签的渠道支付或退款事件按订单与渠道合同处理，团队停用后也可入账。已持久化的同一事件仍可返回原回执。持久事件冲突返回 409。
+
+### 模拟支付手续费、收入依据与守恒调账
+
+- mock-payment 支付成功按订单 `amountMinor` 的 0.6% 以整数四舍五入（half up）计算人民币分手续费，写入 `billing_payment_event.fee_minor`。只有实际完成该次支付的持久事件记录手续费；同一支付事件的重复通知直接返回原回执，同一支付的后续替代通知只重放履约结果且 `fee_minor = 0`，退款事件 `fee_minor = 0`，重复事件不重复计费。支付和退款审计 `details` 包含 `feeMinor` 以及冻结的订单收入依据 `aiRevenueMinor`、`periodRevenueMinor`。
+- 订单在创建时从不可变套餐版本冻结 `amountMinor`、`monthlyCredits`、`aiRevenueMinor` 与 `interval`；之后套餐改版、停售、支付或退款均不改变该收入依据。年单 `periodRevenueMinor` 按 12 期均摊，前 11 期为 `amountMinor div 12`，末期另加 `amountMinor mod 12`，合计守恒。
+- `POST /internal/v1/credits/adjust-refund` 走私有入口与共享密钥，要求 `Idempotency-Key`，请求体为 `{callingService, actorUserId, product, owner, referenceId, occurredAt, attemptId, reason, diffUnits, bugConfirmed?}`。`diffUnits` 为已证实的多扣金额 X，必须是正的规范化十进制字符串且不超过原采购 `billed_units`；`reason` 为 1 至 128 个可打印字符；`bugConfirmed` 缺省为 false。原采购按 `attemptId` 与请求主体匹配，不匹配返回 404 `NOT_FOUND`。
+- 任一条件成立即处置为 `REFUNDED`：X 达到 `5000000` 最小单位（0.05 积分）；X 相对原采购 `billed_units` 达到 1%（以整数交叉乘法 `X × 100 >= billed_units` 判断，零实扣不计算比例、不除零）；或 `bugConfirmed = true`。零实扣或 X 超过 `billed_units` 返回 400 `INVALID_REQUEST`。不满足门槛时写 `AUDIT_ONLY`，不记流水、不修改周期。`diffBps = floor(X × 10000 / billed_units)`，`month` 取原采购 `occurredAt` 的 Asia/Shanghai 自然月。
+- 原周期为 `ACTIVE` 且未过期时，在原周期写 `ADJUST_REFUND` 流水：`delta_available = +X`、`delta_consumed = −X`、其余增量为 0，周期 `available +X`、`consumed −X`。原周期已过期或已撤销时，向主体当前活跃周期补入 `granted +X`、`available +X`，流水 `delta_granted = +X`、`delta_available = +X`、其余增量为 0。没有可用活跃周期时返回 409 `ADJUST_REFUND_INCOMPLETE`（`data` 包含 `attemptId`、`reason`、`month`、`diffUnits`、`diffBps`、`originalCreditPeriodId`、`incomplete: "NO_ACTIVE_CREDIT_PERIOD"`、`retryable: true`），只写入 `billing.credit.adjust_refund.incomplete` 审计而不写差异、流水或回执，保留原幂等键可在后续周期可用时重试，不伪造成功。
+- 调账成功返回 `data: {attemptId, reason, month, diffUnits, diffBps, disposition, refundLedgerId, originalCreditPeriodId, appliedCreditPeriodId, appliedTo, refundedUnits}`；`appliedTo` 为 `ORIGINAL_PERIOD` / `CURRENT_PERIOD`，`AUDIT_ONLY` 时为 null；`refundedUnits` 为该采购累计已退款金额。审计、周期变化、`billing_reconciliation_diff` 记录、`ADJUST_REFUND` 流水和幂等回执在同一 D1 批次提交，并按 `(attempt_id, reason)`、派生审计锚点与幂等键防重；同一载荷重放原响应，不同载荷返回 409 `IDEMPOTENCY_CONFLICT`。累计退款（含本次）不得超过原 `billed_units`，超过返回 400 `INVALID_REQUEST` 且不产生部分退款。
 - 配置或响应异常统一映射为 `503 AUTH_UNAVAILABLE` 或 `503 BILLING_UNAVAILABLE`。非私有入口或错误内部密钥在 Billing 返回 404。账务响应由 `http::json_response` 统一添加 no-store 和安全响应头。运行探针保留既有响应。
 
 ## Billing 模块
@@ -135,9 +144,9 @@ Billing 每页都向 Auth 复核会话和平台 `AUDIT_READ`。Auth 授权端须
 | `lib.rs`、`app.rs` | Worker 请求和定时入口、路由、请求上下文、响应与日志 |
 | `core/` | HTTP、身份、D1、幂等、分页、日历与就绪检查 |
 | `audit/query.rs`、`catalog/repository.rs` | 审计分页、套餐目录与报价 |
-| `orders/service.rs`、`orders/model.rs`、`orders/payments/` | 下单、订单与订阅数据、支付和退款 |
+| `orders/service.rs`、`orders/model.rs`、`orders/revenue.rs`、`orders/payments/` | 下单、订单与订阅数据、收入依据分摊、支付和退款 |
 | `credit/api.rs`、`credit/model.rs`、`credit/snapshot.rs`、`credit/periods.rs`、`credit/cleanup.rs` | 余额、流水、额度周期与定期清理 |
-| `credit/mutations/`、`credit/sql/` | 预扣、释放、结算及查询计划验收共用的 SQL |
+| `credit/mutations/`、`credit/sql/` | 预扣、释放、结算、守恒调账及查询计划验收共用的 SQL |
 | `seats/` | 订阅容量、席位分配、回收和成员离队对账 |
 | `maintenance/runner.rs` | 定时维护编排、批量上限与运行时限 |
 | `testing/hooks.rs`、`testing/credit_fixture.rs` | `test-fixture` 构建专用的路由、时钟与故障注入 |
@@ -162,3 +171,4 @@ Billing 每页都向 Auth 复核会话和平台 `AUDIT_READ`。Auth 授权端须
 | 预扣、预扣超时、预扣续期 | `billing.credit.hold`、`billing.credit.hold.timeout`、`billing.credit.hold.renew` |
 | 迟到结案对账 | `billing.credit.settle.reconciled` |
 | 结算（通用分段与 CAP_TO_HOLD）、主动释放、直扣 | `billing.credit.settle`、`billing.credit.release`、`billing.credit.consume` |
+| 守恒调账、调账未完成记录 | `billing.credit.adjust_refund`、`billing.credit.adjust_refund.incomplete` |

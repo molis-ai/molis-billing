@@ -17,7 +17,7 @@ use crate::{
     },
 };
 
-use super::service::PAYMENT_WINDOW_MS;
+use super::{revenue::RevenueBasis, service::PAYMENT_WINDOW_MS};
 
 const READ_ORDER: &str = "SELECT o.*, p.starts_at, p.ends_at, p.revoked_at
   FROM (
@@ -85,23 +85,6 @@ pub(super) struct Order {
     pub(crate) revoked_at: Option<i64>,
 }
 
-// Only the purchase price is spread over the term. AI face value is already monthly.
-pub(super) fn period_revenue(total: Amount, interval: Interval) -> ApiResult<Vec<Amount>> {
-    let months = interval.months();
-    let count = i128::from(months);
-    let base = total.wide() / count;
-    let remainder = total.wide() % count;
-    (1..=months)
-        .map(|month| {
-            Amount::checked(if month == months {
-                base + remainder
-            } else {
-                base
-            })
-        })
-        .collect()
-}
-
 impl Order {
     pub(crate) fn pending(
         subject: Subject<'_>,
@@ -137,6 +120,10 @@ impl Order {
             ends_at: None,
             revoked_at: None,
         }
+    }
+
+    pub(crate) fn revenue_basis(&self) -> RevenueBasis {
+        RevenueBasis::new(self.amount_minor, self.ai_revenue_minor, self.interval)
     }
 
     pub(crate) fn owner(&self) -> Owner {
@@ -390,23 +377,5 @@ impl Timeline {
             return Err(ApiError::VERSION_CONFLICT);
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn price_allocation_conserves_fen_and_assigns_remainder_to_last_period() {
-        for value in [0, 1, 19_000, 69_000, 199_000, 499_000, i128::from(i64::MAX)] {
-            let total = Amount::checked(value).unwrap();
-            assert_eq!(period_revenue(total, Interval::Month).unwrap(), [total]);
-            let parts = period_revenue(total, Interval::Year).unwrap();
-            assert_eq!(parts.len(), 12);
-            assert!(parts[..11].iter().all(|part| part.wide() == value / 12));
-            assert_eq!(parts[11].wide(), value / 12 + value % 12);
-            assert_eq!(parts.into_iter().map(Amount::wide).sum::<i128>(), value);
-        }
     }
 }

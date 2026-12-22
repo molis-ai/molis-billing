@@ -52,6 +52,7 @@ pub(crate) enum Route<'a> {
     SettleHold(&'a str),
     ReleaseHold(&'a str),
     Consume,
+    AdjustRefund,
     Webhook(&'a str),
     NotFound,
 }
@@ -130,6 +131,7 @@ impl Route<'_> {
             Self::SettleHold(_) => "/internal/v1/credits/holds/{id}/settle",
             Self::ReleaseHold(_) => "/internal/v1/credits/holds/{id}/release",
             Self::Consume => "/internal/v1/credits/consume",
+            Self::AdjustRefund => "/internal/v1/credits/adjust-refund",
             Self::Webhook(_) => "/api/v1/webhooks/{provider}",
             Self::NotFound => "not_found",
         }
@@ -183,6 +185,7 @@ fn route(method: Method, path: &str) -> Route<'_> {
             Route::ReleaseHold(id)
         }
         (Method::Post, ["", "internal", "v1", "credits", "consume"]) => Route::Consume,
+        (Method::Post, ["", "internal", "v1", "credits", "adjust-refund"]) => Route::AdjustRefund,
         (Method::Post, ["", "api", "v1", "webhooks", provider]) if valid_id(provider) => {
             Route::Webhook(provider)
         }
@@ -323,7 +326,8 @@ async fn dispatch(
         | Route::RenewHold(_)
         | Route::SettleHold(_)
         | Route::ReleaseHold(_)
-        | Route::Consume => credit::handle_internal(route, request, &context).await,
+        | Route::Consume
+        | Route::AdjustRefund => credit::handle_internal(route, request, &context).await,
         route => {
             let access =
                 route

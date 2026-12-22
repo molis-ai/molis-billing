@@ -172,10 +172,12 @@ pub(in crate::credit) fn update_period(
         prepare(
             db,
             "UPDATE billing_credit_period
-                  SET available=CAST(? AS INTEGER), reserved=CAST(? AS INTEGER),
-                      consumed=CAST(? AS INTEGER), expired=CAST(? AS INTEGER),
-                      updated_at=?, version=version+1 WHERE id=? AND version=?",
+                  SET granted=CAST(? AS INTEGER), available=CAST(? AS INTEGER),
+                      reserved=CAST(? AS INTEGER), consumed=CAST(? AS INTEGER),
+                      expired=CAST(? AS INTEGER), updated_at=?, version=version+1
+                  WHERE id=? AND version=?",
             &[
+                decimal(period.granted.apply(delta.granted)?),
                 decimal(period.available.apply(delta.available)?),
                 decimal(period.reserved.apply(delta.reserved)?),
                 decimal(period.consumed.apply(delta.consumed)?),

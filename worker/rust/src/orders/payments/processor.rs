@@ -75,6 +75,7 @@ pub(super) trait PaymentProvider {
     fn identifiers(&self, id: &str, kind: Kind) -> (String, String);
     fn verify<'a>(&self, request: &'a mut Request, env: &'a Env) -> Verification<'a>;
     fn accepts(&self, event: &Event) -> bool;
+    fn fee_minor(&self, kind: Kind, amount: Amount) -> ApiResult<Amount>;
 }
 
 fn active_adapter(_env: &Env) -> Option<&'static dyn PaymentProvider> {
@@ -389,6 +390,12 @@ impl Orders<'_> {
             };
 
             // The audit must precede any credit ledger row that references it.
+            let fee = if replayed {
+                Amount::ZERO
+            } else {
+                adapter.fee_minor(event.kind, event.amount_minor)?
+            };
+            let period_revenue = order.revenue_basis().period_revenue_minor()?;
             batch.insert(
                 0,
                 Audit {
@@ -402,13 +409,15 @@ impl Orders<'_> {
                     request_id,
                     details: &json!({"provider": record.provider, "paymentId": event.payment_id,
                         "eventId": event.event_id, "amountMinor": event.amount_minor,
+                        "feeMinor": fee, "aiRevenueMinor": order.ai_revenue_minor,
+                        "periodRevenueMinor": period_revenue,
                         "currency": event.currency, "replay": replayed}),
                     created_at: now,
                 }
                 .prepare(self.db)?,
             );
             if !record_exists {
-                batch.push(record.insert(self.db, &reply, &audit_id, now)?);
+                batch.push(record.insert(self.db, &reply, &audit_id, fee, now)?);
             }
             let committed = match write {
                 Some(write) => write.commit(self.db, batch, &audit_id, &reply, now).await,
