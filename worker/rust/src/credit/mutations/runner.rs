@@ -10,6 +10,7 @@ use crate::{
         identity::{OwnerKind, require_active_tenant_member},
         logging::RequestEvents,
         storage::{self, CommitFailure, MAX_INTEGER, prepare},
+        units::Amount,
     },
     seats::{seat_guard, seat_probe},
 };
@@ -111,8 +112,8 @@ fn parse<T: serde::de::DeserializeOwned>(body: &Value) -> ApiResult<T> {
     serde_json::from_value(body.clone()).map_err(|_| INVALID)
 }
 
-fn check_amount(amount: i64) -> ApiResult<()> {
-    if (1..=MAX_INTEGER).contains(&amount) {
+fn check_amount(amount: Amount) -> ApiResult<()> {
+    if amount != Amount::ZERO {
         Ok(())
     } else {
         Err(INVALID)
@@ -174,7 +175,7 @@ impl Write<'_> {
             Operation::Hold(input) => ("hold", input.amount),
             Operation::Consume(input) => ("consume", input.amount),
             Operation::Settle(_, segment) => ("settle", segment.amount),
-            Operation::Release(_) => ("release", 0),
+            Operation::Release(_) => ("release", Amount::ZERO),
         };
         self.commit_operation(operation, body, segment, action)
             .await
@@ -244,7 +245,13 @@ impl Write<'_> {
                 Some(id) => (
                     read_hold(self.db, &scope, id)?,
                     prepare(
-                        self.db, "SELECT p.* FROM billing_credit_period p JOIN billing_credit_hold h
+                        self.db, "SELECT p.id, p.starts_at, p.expires_at, p.version, p.status,
+                            CAST(p.granted AS TEXT) AS granted,
+                            CAST(p.available AS TEXT) AS available,
+                            CAST(p.reserved AS TEXT) AS reserved,
+                            CAST(p.consumed AS TEXT) AS consumed,
+                            CAST(p.expired AS TEXT) AS expired
+                            FROM billing_credit_period p JOIN billing_credit_hold h
                             ON h.credit_period_id=p.id WHERE h.id=? AND h.product=? AND h.owner_kind=? AND h.owner_id=?",
                         &[id.into(),scope.product.into(),scope.owner.kind.as_str().into(),scope.owner.id.as_str().into()],
                     )?,
@@ -365,8 +372,9 @@ impl Write<'_> {
             };
             let amount = match operation {
                 Operation::Hold(input) => input.amount,
-                Operation::Release(_) => -mutation.delta.reserved,
-                _ => mutation.amount.unwrap_or_default(),
+                Operation::Release(_) => Amount::checked(-mutation.delta.reserved)?,
+                Operation::Consume(input) => input.amount,
+                Operation::Settle(_, segment) => segment.amount,
             };
             let audit_id = durable_audit.clone().unwrap_or_else(new_id);
             let ledger_id = new_id();

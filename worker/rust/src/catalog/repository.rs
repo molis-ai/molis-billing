@@ -6,22 +6,23 @@ use crate::core::{
     http::{ApiError, ApiResult},
     identity::OwnerKind,
     storage::{db_result, prepare, rows},
+    units::Amount,
 };
 
 // Catalog and subscription reads project the same immutable version columns.
 pub(crate) const ENTITLEMENTS: &str = "json_object(
     'syncEnabled', json(CASE v.sync_enabled WHEN 1 THEN 'true' ELSE 'false' END),
-    'storageLimitBytes', v.storage_limit_bytes,
-    'historyRetentionDays', v.history_retention_days, 'seatLimit', v.seat_limit
+    'storageLimitBytes', CAST(v.storage_limit_bytes AS TEXT),
+    'historyRetentionDays', CAST(v.history_retention_days AS TEXT), 'seatLimit', CAST(v.seat_limit AS TEXT)
 ) AS entitlements";
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Entitlements {
     sync_enabled: bool,
-    storage_limit_bytes: i64,
-    history_retention_days: i64,
-    seat_limit: Option<i64>,
+    storage_limit_bytes: Amount,
+    history_retention_days: Amount,
+    seat_limit: Option<Amount>,
 }
 
 pub(crate) fn decode_entitlements<'de, D>(deserializer: D) -> Result<Entitlements, D::Error>
@@ -35,8 +36,10 @@ where
 fn quotes() -> String {
     format!(
         "SELECT p.plan_id, p.current_version AS plan_version,
-    p.product, p.owner_kind, v.name, v.currency, v.monthly_price_minor,
-    v.yearly_price_minor, v.monthly_credits, p.sale_status, {ENTITLEMENTS}
+    p.product, p.owner_kind, v.name, v.currency, CAST(v.monthly_price_minor AS TEXT) AS monthly_price_minor,
+    CAST(v.yearly_price_minor AS TEXT) AS yearly_price_minor,
+    CAST(v.monthly_credits AS TEXT) AS monthly_credits,
+    CAST(v.ai_revenue_minor AS TEXT) AS ai_revenue_minor, p.sale_status, {ENTITLEMENTS}
     FROM billing_plan p JOIN billing_plan_version v
       ON v.plan_id = p.plan_id AND v.plan_version = p.current_version
     WHERE p.product = ? AND p.owner_kind = ?"
@@ -52,9 +55,10 @@ pub(crate) struct Quote {
     pub(crate) owner_kind: OwnerKind,
     pub(crate) name: String,
     pub(crate) currency: String,
-    pub(crate) monthly_price_minor: i64,
-    pub(crate) yearly_price_minor: i64,
-    pub(crate) monthly_credits: i64,
+    pub(crate) monthly_price_minor: Amount,
+    pub(crate) yearly_price_minor: Amount,
+    pub(crate) monthly_credits: Amount,
+    pub(crate) ai_revenue_minor: Amount,
     #[serde(deserialize_with = "decode_entitlements")]
     entitlements: Entitlements,
     #[serde(skip_serializing)]
@@ -62,7 +66,7 @@ pub(crate) struct Quote {
 }
 
 impl Quote {
-    pub(crate) fn amount_minor(&self, interval: Interval) -> i64 {
+    pub(crate) fn amount_minor(&self, interval: Interval) -> Amount {
         match interval {
             Interval::Month => self.monthly_price_minor,
             Interval::Year => self.yearly_price_minor,

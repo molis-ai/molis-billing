@@ -1,6 +1,7 @@
 use crate::core::{
     http::{ApiError, ApiResult},
     storage::{integer, prepare},
+    units::Amount,
 };
 
 use super::super::model::{CreditPeriod, Delta};
@@ -14,12 +15,12 @@ impl Write<'_> {
     pub(super) async fn consume(
         &self,
         at: i64,
-        amount: i64,
+        amount: Amount,
         period: Option<CreditPeriod>,
     ) -> ApiResult<Mutation> {
         let period = period.ok_or(INSUFFICIENT)?;
         let mut delta = Delta {
-            consumed: amount,
+            consumed: amount.wide(),
             ..Delta::default()
         };
         if period.status == "EXPIRED" {
@@ -28,19 +29,19 @@ impl Write<'_> {
                 include_str!("../sql/consume_expired.sql"),
                 &[period.id.as_str().into(), integer(period.version)?],
             )?
-            .first::<i64>(Some("available"))
+            .first::<Amount>(Some("available"))
             .await
             .map_err(|_| ApiError::BILLING_UNAVAILABLE)?
             .ok_or(ApiError::VERSION_CONFLICT)?;
             if available < amount {
                 return Err(INSUFFICIENT);
             }
-            delta.expired = -amount;
+            delta.expired = -amount.wide();
         } else {
             if period.available < amount {
                 return Err(INSUFFICIENT);
             }
-            delta.available = -amount;
+            delta.available = -amount.wide();
         }
         let mut mutation = Mutation::debit(&period, at, amount, delta);
         mutation
@@ -77,7 +78,7 @@ impl Write<'_> {
 
         let mut hold = row.snapshot();
         let mut delta = Delta {
-            consumed: segment.amount,
+            consumed: segment.amount.wide(),
             ..Delta::default()
         };
         match row.status {
@@ -85,22 +86,26 @@ impl Write<'_> {
                 if row.reserved >= segment.amount
                     && (self.now < row.expires_at || row.expires_at >= period.expires_at) =>
             {
-                hold.reserved -= segment.amount;
-                hold.status = if hold.reserved == 0 { "CLOSED" } else { "OPEN" };
-                delta.reserved = -segment.amount;
+                hold.reserved = hold.reserved.apply(-segment.amount.wide())?;
+                hold.status = if hold.reserved == Amount::ZERO {
+                    "CLOSED"
+                } else {
+                    "OPEN"
+                };
+                delta.reserved = -segment.amount.wide();
             }
             HoldStatus::Expired if period.status == "EXPIRED" && row.expired >= segment.amount => {
                 // A read or scheduled invocation already closed the month. Reclassify only the
                 // reservation that belonged to this hold, retaining the original EXPIRE event.
-                hold.expired -= segment.amount;
-                if hold.expired == 0 {
+                hold.expired = hold.expired.apply(-segment.amount.wide())?;
+                if hold.expired == Amount::ZERO {
                     hold.status = "CLOSED";
                 }
-                delta.expired = -segment.amount;
+                delta.expired = -segment.amount.wide();
             }
             _ => return Err(INSUFFICIENT),
         }
-        hold.settled += segment.amount;
+        hold.settled = hold.settled.apply(segment.amount.wide())?;
         let mut statements = row.update(self.db, &hold, self.now)?.to_vec();
         statements.extend(update_period(self.db, &period, &delta, self.now)?);
         Ok(Mutation {

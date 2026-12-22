@@ -9,6 +9,7 @@ use crate::{
         http::{ApiError, ApiReply, ApiResult},
         identity::{Owner, require_internal_channel},
         storage::{self, integer, prepare},
+        units::Amount,
     },
     credit::{CreditScope, FirstMonthGrant, prepare_paid_first_month},
 };
@@ -19,7 +20,7 @@ struct Payment {
     order_id: String,
     owner: Owner,
     plan_id: String,
-    monthly_credits: i64,
+    monthly_credits: Amount,
     interval: Interval,
     reject_after_grant: bool,
 }

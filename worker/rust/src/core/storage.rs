@@ -3,7 +3,10 @@ use serde::de::DeserializeOwned;
 use wasm_bindgen::JsValue;
 use worker::{D1Database, D1PreparedStatement, D1Result, Error, Result};
 
-use super::http::{ApiError, ApiResult};
+use super::{
+    http::{ApiError, ApiResult},
+    units::Decimal,
+};
 
 pub(crate) const MAX_INTEGER: i64 = 9_007_199_254_740_991;
 const GUARD_FAILURE: &str = "CHECK constraint failed: billing_write_guard_satisfied";
@@ -62,7 +65,12 @@ fn classify_message(message: &str) -> CommitFailure {
     }
 }
 
-/// D1 binds integers via JavaScript Numbers. Fail before losing integer precision.
+/// Pair only with CAST(? AS INTEGER). Decimal construction already checked SQLite's range.
+pub(crate) fn decimal<const SIGNED: bool>(value: Decimal<SIGNED>) -> JsValue {
+    JsValue::from_str(&value.wide().to_string())
+}
+
+/// For timestamps and bounded metadata only. Never bind amounts here.
 pub(crate) fn integer(value: i64) -> ApiResult<JsValue> {
     if !(-MAX_INTEGER..=MAX_INTEGER).contains(&value) {
         return Err(ApiError::BILLING_UNAVAILABLE);

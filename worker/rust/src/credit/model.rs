@@ -6,7 +6,8 @@ use crate::core::{
     http::ApiResult,
     idempotency::Audit,
     identity::Owner,
-    storage::{integer, prepare},
+    storage::{decimal, integer, prepare},
+    units::{Amount, Signed},
 };
 
 pub(super) const SYSTEM: &str = "billing";
@@ -28,11 +29,11 @@ pub(super) fn optional(value: Option<&str>) -> JsValue {
 
 #[derive(Default)]
 pub(super) struct Delta {
-    pub(super) granted: i64,
-    pub(super) available: i64,
-    pub(super) reserved: i64,
-    pub(super) consumed: i64,
-    pub(super) expired: i64,
+    pub(super) granted: i128,
+    pub(super) available: i128,
+    pub(super) reserved: i128,
+    pub(super) consumed: i128,
+    pub(super) expired: i128,
 }
 
 pub(super) struct LedgerEntry<'a> {
@@ -58,12 +59,18 @@ impl LedgerEntry<'_> {
              (id, credit_period_id, hold_id, product, owner_kind, owner_id, kind,
               delta_granted, delta_available, delta_reserved, delta_consumed, delta_expired,
               reference_id, actor_user_id, calling_service, request_id, audit_id, occurred_at, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?,
+                     CAST(? AS INTEGER), CAST(? AS INTEGER), CAST(? AS INTEGER), CAST(? AS INTEGER), CAST(? AS INTEGER),
+                     ?, ?, ?, ?, ?, ?, ?)",
             &[
                 self.id.into(), self.period_id.into(), optional(self.hold_id),
                 audit.product.into(), audit.owner.kind.as_str().into(), audit.owner.id.as_str().into(),
-                self.kind.into(), integer(self.delta.granted)?, integer(self.delta.available)?,
-                integer(self.delta.reserved)?, integer(self.delta.consumed)?, integer(self.delta.expired)?,
+                self.kind.into(),
+                decimal(Signed::checked(self.delta.granted)?),
+                decimal(Signed::checked(self.delta.available)?),
+                decimal(Signed::checked(self.delta.reserved)?),
+                decimal(Signed::checked(self.delta.consumed)?),
+                decimal(Signed::checked(self.delta.expired)?),
                 optional(self.reference), optional(self.actor), audit.calling_service.into(),
                 audit.request_id.into(), audit.id.into(), integer(self.occurred_at)?,
                 integer(audit.created_at)?,
@@ -77,10 +84,11 @@ pub(super) struct CreditPeriod {
     pub(crate) id: String,
     pub(crate) starts_at: i64,
     pub(crate) expires_at: i64,
-    pub(crate) granted: i64,
-    pub(crate) available: i64,
-    pub(crate) reserved: i64,
-    pub(crate) consumed: i64,
+    pub(crate) granted: Amount,
+    pub(crate) available: Amount,
+    pub(crate) reserved: Amount,
+    pub(crate) consumed: Amount,
+    pub(crate) expired: Amount,
     pub(crate) version: i64,
     pub(crate) status: String,
 }

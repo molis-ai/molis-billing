@@ -12,6 +12,7 @@ use crate::{
         identity::VerifiedUser,
         logging::{self, RequestEvents},
         storage::{self, CommitFailure, prepare},
+        units::Amount,
     },
     credit::{CreditScope, FirstMonthGrant, prepare_paid_first_month},
 };
@@ -63,7 +64,7 @@ pub(super) struct Event {
     pub(super) kind: Kind,
     pub(super) payment_id: String,
     pub(super) order_id: String,
-    pub(super) amount_minor: i64,
+    pub(super) amount_minor: Amount,
     pub(super) currency: String,
 }
 

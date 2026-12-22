@@ -7,6 +7,7 @@ use worker::{D1Database, D1PreparedStatement};
 use crate::core::{
     http::ApiResult,
     storage::{guard, integer, prepare},
+    units::Amount,
 };
 
 const ACTIVE: &str = "FROM billing_team_seat WHERE product=? AND tenant_id=? AND status='ACTIVE'";
@@ -15,7 +16,11 @@ const HAS_SEAT: &str = "EXISTS (SELECT 1 FROM billing_team_seat
 
 const CAPACITY: &str = "FROM billing_order_service_period p
     JOIN billing_order o ON o.id=p.order_id AND o.status='PAID'
-    JOIN billing_plan_version v ON (v.plan_id,v.plan_version)=(o.plan_id,o.plan_version)
+    JOIN (
+        SELECT plan_id, plan_version, seat_limit AS seat_limit_integer,
+               CAST(seat_limit AS TEXT) AS seat_limit
+        FROM billing_plan_version
+    ) v ON (v.plan_id,v.plan_version)=(o.plan_id,o.plan_version)
     WHERE p.product=?1 AND p.owner_kind='TENANT' AND p.owner_id=?2 AND p.revoked_at IS NULL
     ";
 
@@ -31,7 +36,7 @@ pub(super) struct Seat {
 
 #[derive(Deserialize)]
 pub(super) struct Capacity {
-    pub(super) seat_limit: Option<i64>,
+    pub(super) seat_limit: Option<Amount>,
 }
 
 pub(super) struct Team<'a> {
@@ -91,7 +96,7 @@ impl Team<'_> {
             db,
             &format!(
                 "(WITH clock(now) AS (SELECT MAX(?3,{clock}))
-             SELECT v.seat_limit {CAPACITY}
+             SELECT v.seat_limit_integer {CAPACITY}
              AND p.starts_at <= (SELECT now FROM clock) AND p.ends_at > (SELECT now FROM clock) LIMIT 1) >
              (SELECT COUNT(*) FROM billing_team_seat
               WHERE product=?1 AND tenant_id=?2 AND status='ACTIVE')

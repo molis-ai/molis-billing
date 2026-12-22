@@ -17,7 +17,7 @@ use crate::{
     seats::seat_probe,
 };
 
-use super::model::{Order, Subject, Timeline};
+use super::model::{Order, Subject, Timeline, period_revenue};
 
 pub(super) const PAYMENT_WINDOW_MS: i64 = 1_800_000;
 pub(super) const MAX_ATTEMPTS: usize = 3;
@@ -252,7 +252,11 @@ impl<'a> Orders<'a> {
                     product: write.key.product,
                     owner: write.key.owner,
                     request_id,
-                    details: &json!({"planId": order.plan_id, "planVersion": order.plan_version}),
+                    details: &json!({
+                        "planId": order.plan_id, "planVersion": order.plan_version,
+                        "aiRevenueMinor": order.ai_revenue_minor,
+                        "periodRevenueMinor": period_revenue(order.amount_minor, order.interval)?,
+                    }),
                     created_at: now,
                 }
                 .prepare(self.db)?,

@@ -3,7 +3,8 @@ use worker::{D1Database, D1PreparedStatement};
 
 use crate::core::{
     http::{ApiError, ApiResult, generated_id as new_id},
-    storage::{guard, integer, prepare},
+    storage::{decimal, guard, integer, prepare},
+    units::Amount,
 };
 
 use super::super::model::{CreditPeriod, CreditScope, Delta};
@@ -19,11 +20,11 @@ pub(in crate::credit) struct Hold {
     pub(crate) credit_period_id: String,
     pub(crate) reference_id: String,
     pub(crate) status: &'static str,
-    pub(crate) amount: i64,
-    pub(crate) reserved: i64,
-    pub(crate) settled: i64,
-    pub(crate) released: i64,
-    pub(crate) expired: i64,
+    pub(crate) amount: Amount,
+    pub(crate) reserved: Amount,
+    pub(crate) settled: Amount,
+    pub(crate) released: Amount,
+    pub(crate) expired: Amount,
     pub(crate) expires_at: i64,
 }
 
@@ -35,11 +36,11 @@ pub(in crate::credit) struct HoldRow {
     pub(crate) actor_user_id: String,
     pub(super) calling_service: String,
     pub(super) status: HoldStatus,
-    pub(super) amount: i64,
-    pub(super) reserved: i64,
-    pub(super) settled: i64,
-    pub(super) released: i64,
-    pub(super) expired: i64,
+    pub(super) amount: Amount,
+    pub(super) reserved: Amount,
+    pub(super) settled: Amount,
+    pub(super) released: Amount,
+    pub(super) expired: Amount,
     pub(crate) expires_at: i64,
     pub(super) occurred_at: i64,
     pub(super) version: i64,
@@ -102,10 +103,10 @@ impl HoldRow {
             guard(db, "EXISTS (SELECT 1 FROM billing_credit_hold WHERE id=? AND version=?)",
                   &[self.id.as_str().into(), integer(self.version)?])?,
             prepare(db, "UPDATE billing_credit_hold
-                      SET reserved=?, settled=?, released=?, expired=?, status=?, updated_at=?, version=version+1
+                      SET reserved=CAST(? AS INTEGER), settled=CAST(? AS INTEGER), released=CAST(? AS INTEGER), expired=CAST(? AS INTEGER), status=?, updated_at=?, version=version+1
                       WHERE id=? AND version=?",
-                 &[integer(updated.reserved)?, integer(updated.settled)?, integer(updated.released)?,
-                   integer(updated.expired)?, updated.status.into(), integer(now)?, self.id.as_str().into(),
+                 &[decimal(updated.reserved), decimal(updated.settled), decimal(updated.released),
+                   decimal(updated.expired), updated.status.into(), integer(now)?, self.id.as_str().into(),
                    integer(self.version)?])?,
         ])
     }
@@ -130,10 +131,17 @@ pub(in crate::credit) fn read_hold(
 ) -> ApiResult<D1PreparedStatement> {
     let mut values = scope.values().to_vec();
     values.push(id.into());
-    prepare(db, "SELECT id, credit_period_id, reference_id, actor_user_id, calling_service,
-                    status, amount, reserved, settled, released, expired, expires_at, occurred_at, version
+    prepare(
+        db,
+        "SELECT id, credit_period_id, reference_id, actor_user_id, calling_service,
+                    status, CAST(amount AS TEXT) AS amount,
+                    CAST(reserved AS TEXT) AS reserved,
+                    CAST(settled AS TEXT) AS settled,
+                    CAST(released AS TEXT) AS released,
+                    CAST(expired AS TEXT) AS expired, expires_at, occurred_at, version
               FROM billing_credit_hold WHERE product=? AND owner_kind=? AND owner_id=? AND id=?",
-         &values)
+        &values,
+    )
 }
 
 impl Write<'_> {
@@ -160,9 +168,9 @@ impl Write<'_> {
             status: "OPEN",
             amount: input.amount,
             reserved: input.amount,
-            settled: 0,
-            released: 0,
-            expired: 0,
+            settled: Amount::ZERO,
+            released: Amount::ZERO,
+            expired: Amount::ZERO,
             expires_at: input.expires_at,
         };
         let mut values = vec![hold.id.as_str().into(), period.id.as_str().into()];
@@ -172,23 +180,23 @@ impl Write<'_> {
             self.usage.actor_user_id.as_str().into(),
             self.usage.calling_service.as_str().into(),
             self.events.id.into(),
-            integer(input.amount)?,
-            integer(input.amount)?,
+            decimal(input.amount),
+            decimal(input.amount),
             integer(self.usage.occurred_at)?,
             integer(self.now)?,
             integer(input.expires_at)?,
             integer(self.now)?,
         ]);
         let delta = Delta {
-            available: -input.amount,
-            reserved: input.amount,
+            available: -input.amount.wide(),
+            reserved: input.amount.wide(),
             ..Delta::default()
         };
         let mut statements = update_period(self.db, &period, &delta, self.now)?.to_vec();
         statements.push(prepare(self.db, "INSERT INTO billing_credit_hold
             (id, credit_period_id, product, owner_kind, owner_id, reference_id, actor_user_id, calling_service,
              request_id, status, amount, reserved, settled, released, expired, occurred_at, created_at, expires_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, 0, 0, 0, ?, ?, ?, ?)", &values)?);
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', CAST(? AS INTEGER), CAST(? AS INTEGER), 0, 0, 0, ?, ?, ?, ?)", &values)?);
         Ok(Mutation {
             statements,
             period_id: Some(period.id),
@@ -223,10 +231,10 @@ impl Write<'_> {
                 return Err(ApiError::BILLING_UNAVAILABLE);
             }
             mutation.period_id = Some(period.id.clone());
-            mutation.delta.available = hold.reserved;
-            mutation.delta.reserved = -hold.reserved;
-            hold.released += hold.reserved;
-            hold.reserved = 0;
+            mutation.delta.available = hold.reserved.wide();
+            mutation.delta.reserved = -hold.reserved.wide();
+            hold.released = hold.released.apply(hold.reserved.wide())?;
+            hold.reserved = Amount::ZERO;
             hold.status = "CLOSED";
             mutation
                 .statements

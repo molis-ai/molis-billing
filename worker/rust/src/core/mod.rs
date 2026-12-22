@@ -4,4 +4,6 @@ pub(crate) mod idempotency;
 pub(crate) mod identity;
 pub(crate) mod logging;
 pub(crate) mod pagination;
+pub(crate) mod pricing;
 pub(crate) mod storage;
+pub(crate) mod units;

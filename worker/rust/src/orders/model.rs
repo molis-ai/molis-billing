@@ -12,14 +12,23 @@ use crate::{
         http::{ApiError, ApiResult, generated_id as new_id},
         identity::{Owner, VerifiedUser},
         pagination::Page,
-        storage::{self, db_result, integer, prepare},
+        storage::{self, db_result, decimal, integer, prepare},
+        units::Amount,
     },
 };
 
 use super::service::PAYMENT_WINDOW_MS;
 
 const READ_ORDER: &str = "SELECT o.*, p.starts_at, p.ends_at, p.revoked_at
-  FROM billing_order o LEFT JOIN billing_order_service_period p ON p.order_id=o.id";
+  FROM (
+    SELECT id, product, owner_kind, owner_id, actor_user_id,
+           plan_id, plan_version, interval, currency, billing_time_zone, status,
+           created_at, payment_expires_at, paid_at, refunded_at, payment_provider,
+           provider_payment_id, version, CAST(amount_minor AS TEXT) AS amount_minor,
+           CAST(monthly_credits AS TEXT) AS monthly_credits,
+           CAST(ai_revenue_minor AS TEXT) AS ai_revenue_minor
+    FROM billing_order
+  ) o LEFT JOIN billing_order_service_period p ON p.order_id=o.id";
 const SCOPED: &str = "o.product=? AND o.owner_kind=? AND o.owner_id=?";
 
 #[derive(Clone, Copy)]
@@ -59,8 +68,9 @@ pub(super) struct Order {
     pub(crate) plan_version: i64,
     pub(crate) interval: Interval,
     pub(crate) currency: String,
-    pub(crate) amount_minor: i64,
-    pub(crate) monthly_credits: i64,
+    pub(crate) amount_minor: Amount,
+    pub(super) ai_revenue_minor: Amount,
+    pub(crate) monthly_credits: Amount,
     pub(crate) billing_time_zone: String,
     pub(crate) status: Status,
     pub(crate) created_at: i64,
@@ -73,6 +83,23 @@ pub(super) struct Order {
     pub(crate) starts_at: Option<i64>,
     pub(crate) ends_at: Option<i64>,
     pub(crate) revoked_at: Option<i64>,
+}
+
+// Only the purchase price is spread over the term. AI face value is already monthly.
+pub(super) fn period_revenue(total: Amount, interval: Interval) -> ApiResult<Vec<Amount>> {
+    let months = interval.months();
+    let count = i128::from(months);
+    let base = total.wide() / count;
+    let remainder = total.wide() % count;
+    (1..=months)
+        .map(|month| {
+            Amount::checked(if month == months {
+                base + remainder
+            } else {
+                base
+            })
+        })
+        .collect()
 }
 
 impl Order {
@@ -96,6 +123,7 @@ impl Order {
             currency: quote.currency.clone(),
             amount_minor: quote.amount_minor(interval),
             monthly_credits: quote.monthly_credits,
+            ai_revenue_minor: quote.ai_revenue_minor,
             billing_time_zone: zone.into(),
             status: Status::PendingPayment,
             created_at: now,
@@ -142,7 +170,7 @@ impl Order {
             "id": self.id, "product": self.product,
             "ownerKind": self.owner_kind, "ownerId": self.owner_id, "actorUserId": self.actor_user_id,
             "planId": self.plan_id, "planVersion": self.plan_version, "interval": self.interval,
-            "currency": self.currency, "amountMinor": self.amount_minor, "monthlyCredits": self.monthly_credits,
+            "currency": self.currency, "amountMinor": self.amount_minor, "aiRevenueMinor": self.ai_revenue_minor, "monthlyCredits": self.monthly_credits,
             "billingTimeZone": self.billing_time_zone, "status": self.status_at(now),
             "createdAt": self.created_at, "paymentExpiresAt": self.payment_expires_at,
             "paidAt": self.paid_at, "refundedAt": self.refunded_at,
@@ -153,12 +181,12 @@ impl Order {
     pub(crate) fn insert(&self, db: &D1Database) -> ApiResult<D1PreparedStatement> {
         prepare(db, "INSERT INTO billing_order
             (id, product, owner_kind, owner_id, actor_user_id, plan_id, plan_version, interval,
-             currency, amount_minor, monthly_credits, billing_time_zone, status, created_at, payment_expires_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_PAYMENT', ?, ?)", &[
+             currency, amount_minor, monthly_credits, ai_revenue_minor, billing_time_zone, status, created_at, payment_expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS INTEGER), CAST(? AS INTEGER), CAST(? AS INTEGER), ?, 'PENDING_PAYMENT', ?, ?)", &[
             self.id.as_str().into(), self.product.as_str().into(), self.owner_kind.as_str().into(),
             self.owner_id.as_str().into(), self.actor_user_id.as_str().into(), self.plan_id.as_str().into(),
             integer(self.plan_version)?, self.interval.as_str().into(), self.currency.as_str().into(),
-            integer(self.amount_minor)?, integer(self.monthly_credits)?, self.billing_time_zone.as_str().into(),
+            decimal(self.amount_minor), decimal(self.monthly_credits), decimal(self.ai_revenue_minor), self.billing_time_zone.as_str().into(),
             integer(self.created_at)?, integer(self.payment_expires_at)?,
         ])
     }
@@ -240,7 +268,8 @@ pub(super) struct ServicePeriod {
     pub(crate) entitlements: Entitlements,
     plan_name: String,
     interval: Interval,
-    monthly_credits: i64,
+    monthly_credits: Amount,
+    ai_revenue_minor: Amount,
 }
 
 impl ServicePeriod {
@@ -265,6 +294,7 @@ impl ServicePeriod {
             "startsAt": self.starts_at, "endsAt": self.ends_at,
             "planId": self.plan_id, "planVersion": self.plan_version, "planName": self.plan_name,
             "interval": self.interval, "monthlyCredits": self.monthly_credits,
+            "aiRevenueMinor": self.ai_revenue_minor,
             "entitlements": self.entitlements,
         });
         if show_order_id {
@@ -322,7 +352,8 @@ impl Timeline {
         values.push(integer(now)?);
         let query = format!("SELECT p.order_id, p.subscription_id, p.month_offset, p.month_count, p.starts_at,
                p.ends_at, s.anchor_at, s.billing_time_zone, o.plan_id, o.plan_version, v.name AS plan_name,
-               o.interval, o.monthly_credits, {ENTITLEMENTS}
+               o.interval, CAST(o.monthly_credits AS TEXT) AS monthly_credits,
+               CAST(o.ai_revenue_minor AS TEXT) AS ai_revenue_minor, {ENTITLEMENTS}
             FROM billing_order_service_period p
             JOIN billing_subscription s ON s.id=p.subscription_id
             JOIN billing_order o ON o.id=p.order_id
@@ -359,5 +390,23 @@ impl Timeline {
             return Err(ApiError::VERSION_CONFLICT);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn price_allocation_conserves_fen_and_assigns_remainder_to_last_period() {
+        for value in [0, 1, 19_000, 69_000, 199_000, 499_000, i128::from(i64::MAX)] {
+            let total = Amount::checked(value).unwrap();
+            assert_eq!(period_revenue(total, Interval::Month).unwrap(), [total]);
+            let parts = period_revenue(total, Interval::Year).unwrap();
+            assert_eq!(parts.len(), 12);
+            assert!(parts[..11].iter().all(|part| part.wide() == value / 12));
+            assert_eq!(parts[11].wide(), value / 12 + value % 12);
+            assert_eq!(parts.into_iter().map(Amount::wide).sum::<i128>(), value);
+        }
     }
 }

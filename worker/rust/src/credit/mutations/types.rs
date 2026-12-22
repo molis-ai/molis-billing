@@ -4,7 +4,8 @@ use worker::{D1Database, D1PreparedStatement};
 use crate::core::{
     http::{ApiError, ApiResult, valid_id},
     identity::{Owner, OwnerKind},
-    storage::{guard, integer, prepare},
+    storage::{decimal, guard, integer, prepare},
+    units::Amount,
 };
 
 use super::super::model::{CreditPeriod, CreditScope, Delta, SYSTEM};
@@ -29,7 +30,7 @@ pub(super) struct Usage {
 pub(super) struct HoldRequest {
     #[serde(flatten)]
     pub(super) usage: Usage,
-    pub(super) amount: i64,
+    pub(super) amount: Amount,
     pub(super) expires_at: i64,
 }
 
@@ -38,14 +39,14 @@ pub(super) struct HoldRequest {
 pub(super) struct ConsumeRequest {
     #[serde(flatten)]
     pub(super) usage: Usage,
-    pub(super) amount: i64,
+    pub(super) amount: Amount,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Segment {
     pub(super) occurred_at: i64,
-    pub(super) amount: i64,
+    pub(super) amount: Amount,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -108,11 +109,11 @@ pub(super) struct Mutation {
     pub(super) kind: &'static str,
     pub(super) delta: Delta,
     pub(super) occurred_at: i64,
-    pub(super) amount: Option<i64>,
+    pub(super) amount: Option<Amount>,
 }
 
 impl Mutation {
-    pub(super) fn debit(period: &CreditPeriod, at: i64, amount: i64, delta: Delta) -> Self {
+    pub(super) fn debit(period: &CreditPeriod, at: i64, amount: Amount, delta: Delta) -> Self {
         Self {
             statements: Vec::new(),
             period_id: Some(period.id.clone()),
@@ -133,12 +134,30 @@ pub(in crate::credit) fn update_period(
     now: i64,
 ) -> ApiResult<[D1PreparedStatement; 2]> {
     Ok([
-        guard(db, "EXISTS (SELECT 1 FROM billing_credit_period WHERE id=? AND version=? AND status=?)",
-              &[period.id.as_str().into(), integer(period.version)?, period.status.as_str().into()])?,
-        prepare(db, "UPDATE billing_credit_period
-                  SET available=available+?, reserved=reserved+?, consumed=consumed+?, expired=expired+?,
+        guard(
+            db,
+            "EXISTS (SELECT 1 FROM billing_credit_period WHERE id=? AND version=? AND status=?)",
+            &[
+                period.id.as_str().into(),
+                integer(period.version)?,
+                period.status.as_str().into(),
+            ],
+        )?,
+        prepare(
+            db,
+            "UPDATE billing_credit_period
+                  SET available=CAST(? AS INTEGER), reserved=CAST(? AS INTEGER),
+                      consumed=CAST(? AS INTEGER), expired=CAST(? AS INTEGER),
                       updated_at=?, version=version+1 WHERE id=? AND version=?",
-             &[integer(delta.available)?, integer(delta.reserved)?, integer(delta.consumed)?, integer(delta.expired)?,
-               integer(now)?, period.id.as_str().into(), integer(period.version)?])?,
+            &[
+                decimal(period.available.apply(delta.available)?),
+                decimal(period.reserved.apply(delta.reserved)?),
+                decimal(period.consumed.apply(delta.consumed)?),
+                decimal(period.expired.apply(delta.expired)?),
+                integer(now)?,
+                period.id.as_str().into(),
+                integer(period.version)?,
+            ],
+        )?,
     ])
 }

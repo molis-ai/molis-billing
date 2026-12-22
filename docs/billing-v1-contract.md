@@ -39,18 +39,45 @@ Billing 使用 `AUTH` 绑定分别连接 `molis-auth-test`、`molis-auth-product
 
 ### 数据与分页
 
-成功 envelope 为 `{"data":...}`，错误 envelope 为 `{"error":{"code":"...","message":"..."},"requestId":"..."}`，响应头 `X-Request-Id` 与错误正文中的 ID 一致。时间字段是 UTC Unix 毫秒整数，金额是币种的最小货币单位整数，Credit 是整数。标识符是字符串。JSON DTO 字段采用 camelCase。下列列表对象为 `data: {items, nextCursor}`，其中 `nextCursor` 可为 null。
+成功 envelope 为 `{"data":...}`，错误 envelope 为 `{"error":{"code":"...","message":"..."},"requestId":"..."}`，响应头 `X-Request-Id` 与错误正文中的 ID 一致。时间字段是 UTC Unix 毫秒整数。金额、积分及大整数额度使用下述十进制字符串。标识符是字符串。JSON DTO 字段采用 camelCase。下列列表对象为 `data: {items, nextCursor}`，其中 `nextCursor` 可为 null。
 
 - 订单、流水和授权的审计列表使用 `limit` 和 `cursor`。默认 20，允许 1–100，按 `created_at DESC, id DESC` 稳定排序。读取 `limit+1` 条以生成下一页位置，下一页在已过滤范围内使用 `(created_at,id) < (?,?)`。客户端原样带回服务端返回的 cursor。
-- 目录返回 `data: {items}`，每项为 `{planId, planVersion, product, ownerKind, name, currency, monthlyPriceMinor, yearlyPriceMinor, monthlyCredits}`。只返回相应主体类型在售的当前版本，按 planId 排序。
+- 目录返回 `data: {items}`，每项为 `{planId, planVersion, product, ownerKind, name, currency, monthlyPriceMinor, yearlyPriceMinor, monthlyCredits, aiRevenueMinor, entitlements}`。只返回相应主体类型在售的当前版本，按 planId 排序。
 - `POST /orders` 请求为 `{planId, interval, billingTimeZone?}`。interval 为 `MONTH` 或 `YEAR`，时区省略时用 Asia/Shanghai。成功是 HTTP 201，响应 data 为 Order。订单详情和续付均使用原订单 ID。支付和退款请求体可省略或为空对象，成功是 HTTP 200，data 为 Order。三个订单写入路由都要求 `Idempotency-Key`。由服务端确定金额、版本、操作者和操作时刻。
-- Order 字段为 `{id, product, ownerKind, ownerId, actorUserId, planId, planVersion, interval, currency, amountMinor, monthlyCredits, billingTimeZone, status, createdAt, paymentExpiresAt, paidAt, refundedAt, servicePeriod, refundable}`。状态为 `PENDING_PAYMENT` / `EXPIRED` / `PAID` / `REFUNDED`。servicePeriod 在支付前为 null，否则为 `{orderId, startsAt, endsAt, revokedAt}`。paidAt、refundedAt、revokedAt 可为 null。退款额为整单 amountMinor。refundable 由服务端时间和状态判定。
-- 订阅读取为 `{product, ownerKind, ownerId, billingTimeZone, currentPeriod, futurePeriod, paidThroughAt}`。无有效数据时后四项各按实际情况为 null。两个 Period 字段使用 `{startsAt, endsAt, planId, planVersion, planName, interval, monthlyCredits}`；Order 权限用户另见对应 orderId。
+- Order 字段为 `{id, product, ownerKind, ownerId, actorUserId, planId, planVersion, interval, currency, amountMinor, monthlyCredits, aiRevenueMinor, billingTimeZone, status, createdAt, paymentExpiresAt, paidAt, refundedAt, servicePeriod, refundable}`。状态为 `PENDING_PAYMENT` / `EXPIRED` / `PAID` / `REFUNDED`。servicePeriod 在支付前为 null，否则为 `{orderId, startsAt, endsAt, revokedAt}`。paidAt、refundedAt、revokedAt 可为 null。退款额为整单 amountMinor。refundable 由服务端时间和状态判定。
+- 订阅读取为 `{product, ownerKind, ownerId, billingTimeZone, currentPeriod, futurePeriod, paidThroughAt}`。无有效数据时后四项各按实际情况为 null。两个 Period 字段使用 `{startsAt, endsAt, planId, planVersion, planName, interval, monthlyCredits, aiRevenueMinor, entitlements}`；Order 权限用户另见对应 orderId。
 - 余额为 `{product, ownerKind, ownerId, available, granted, reserved, consumed, currentCreditPeriod}`。currentCreditPeriod 为 `{startsAt, expiresAt}` 或 null，查询错误走错误 envelope。流水项为 `{id, kind, creditPeriodId, holdId, deltaGranted, deltaAvailable, deltaReserved, deltaConsumed, deltaExpired, referenceId, actorUserId, callingService, requestId, occurredAt, createdAt}`，可空字段按存储结果返回。权益检查使用相同查询参数和空请求体，见下节。
+
+### 金额与积分精度
+
+- 1 元 = 10 积分 = 1,000,000,000 最小单位。1 积分 = 100,000,000 最小单位。1 micro_cny = 1,000 最小单位。人民币金额以分（minor）计，积分以最小单位（units）计。
+- 目录、订单、支付回调、订阅、余额、预扣和结算中的 `*Minor`、`monthlyCredits`、`amount` 及余额各分项均为非负十进制整数字符串。预扣、直扣和每个通用结算段的 `amount` 必须为正。流水 `delta*` 可为负数。审计、日志、成功回执及 402 的分段明细保留相同表示。
+- 只接收 ASCII 的 `0` 或无前导零的正整数，负增量以单个 `-` 开头。范围为 0 到 9223372036854775807，带符号增量下限为 -9223372036854775808。JSON 数字、空白、正号、负零、小数、指数及越界输入返回 400 `INVALID_REQUEST`。例如预扣 `{"amount":"10000000000000001"}` 对应 `"deltaAvailable":"-10000000000000001"`。
+- 客户端以 BigInt 运算。Worker 以 i128 计算，校验有符号 64 位范围后将十进制 TEXT 参数通过 `CAST(? AS INTEGER)` 存入 D1。读列与金额聚合结果用 `CAST(... AS TEXT)`。无当前周期时余额各项为 `"0"` 且 `currentCreditPeriod` 为 null。读取或累计出错走错误响应。
+
+| 开发套餐 | 月价（元） | 月积分 | monthlyCredits | aiRevenueMinor（月度分） |
+| --- | ---: | ---: | ---: | ---: |
+| work-personal-sync | 19 | 50 | `"5000000000"` | `"500"` |
+| work-personal-pro | 69 | 500 | `"50000000000"` | `"5000"` |
+| work-team-starter | 199 | 1,500 | `"150000000000"` | `"15000"` |
+| work-team-growth | 499 | 4,000 | `"400000000000"` | `"40000"` |
+
+订单按购买时版本保存每月积分与 AI 收入依据。年付连续 12 期各发完整月额度，每期 AI 面值均为 `aiRevenueMinor`。下单审计 `details.periodRevenueMinor` 按服务期顺序记录订单价的分摊金额字符串。月单只有一项，年单前 11 项各为 `amountMinor div 12`，末期另加 `amountMinor mod 12`。例如 19,000 分分为 11 期 1,583 分和末期 1,587 分。分摊依据不改变支付、退款资格或实际收款状态。
+
+### 托管模型定价 v2026.12
+
+定价源为 `worker/rust/src/core/pricing.rs`，跨仓验收向量见 `worker/tests/fixtures/ai-pricing.json`。全天使用同一组价格，单位为每百万 Token 的 micro_cny。目标毛利 `target_margin_bps=1000`，倍率 `markup_bps=11500`。
+
+| 模型 | 命中输入 | 未命中输入 | 输出 | 默认输出上限 |
+| --- | ---: | ---: | ---: | ---: |
+| molis/deepseek-flash | 40000 | 2000000 | 8000000 | 16384 |
+| molis/deepseek-v4-pro | 300000 | 9000000 | 27000000 | 32768 |
+
+将三类 Token 数分别乘以上表单价后求和，除以 1,000,000，只对总成本向上取整一次得到 `costMicroCny`。零用量成本为零。`requestedUnits = costMicroCny × 1150`。命中 80,000、未命中 20,000、输出 10,000 时，Flash 成本 123200，报价 141680000 最小单位。Pro 成本 474000，报价 545100000 最小单位。
 
 ### 套餐资源与团队席位
 
-目录套餐和订阅的当前、未来服务期都有 `entitlements: {syncEnabled, storageLimitBytes, historyRetentionDays, seatLimit}`。目录使用在售版本，服务期通过订单引用原不可变版本。个人版本的 `seatLimit` 为 null。关闭同步的版本存储和历史配额均为 0。默认开发目录提供两个个人套餐和两个团队套餐，Credit 按 1 CNY = 1,000 Credits 的精度配置，历史 Credit 整数维持原值。
+目录套餐和订阅的当前、未来服务期都有 `entitlements: {syncEnabled, storageLimitBytes, historyRetentionDays, seatLimit}`。目录使用在售版本，服务期通过订单引用原不可变版本。个人版本的 `seatLimit` 为 null。存储字节数、历史保留天数和非空席位上限均为非负十进制整数字符串。关闭同步的版本存储和历史配额均为 `"0"`。已用席位数 `usedSeats` 为当前列表计数。
 
 权益检查返回 `{active, planId, planVersion, endsAt, seatAssigned, entitlements}`。无当前服务期时，`active` 和 `seatAssigned` 为 false，其他字段为 null。团队响应另含 `mySeatAssigned`，只表示经验证的当前成员是否仍有该产品的活跃席位记录，独立于服务期。过期时该字段可为 true，但不授予付费权益。个人响应不含该字段。个人已订阅即拥有权益。团队已订阅但本人无活跃席位时，`active` 仍为 true，`seatAssigned` 为 false，`entitlements` 为 null。产品调用方用 `entitlements !== null` 判断是否取得资源权益。
 
@@ -107,7 +134,7 @@ Billing 每页都向 Auth 复核会话和平台 `AUDIT_READ`。Auth 授权端须
 
 - `identity::authorize_user` 对目标调用 subjects/verify，并执行路由对应的活跃主体、历史读取或管理授权。`VerifiedUser::ledger_actor_filter` 提供成员可见性过滤所需的 actor。在服务绑定缺失或密钥缺失时封闭失败。
 - `audit::handle` 在私有入口校验共享密钥，经 `identity::authorize_platform_audit` 检查平台权限后使用 `billing_audit_page` 索引读取分页。
-- `catalog::find_quote` 供订单节点查当前在售版本。创建订单在同一批次复核 current_version/sale_status，按该版本冻结 amount_minor、currency、monthly_credits、interval。支付后继续按已冻结版本履约。
+- `catalog::find_quote` 供订单节点查当前在售版本。创建订单在同一批次复核 current_version/sale_status，按该版本冻结 amount_minor、currency、monthly_credits、ai_revenue_minor、interval。支付后继续按已冻结版本履约。
 - `calendar::purchase_period` 共用首购/过期重买、月转年、年转月安排。订阅保存 anchor_at 和 billing_time_zone，每单服务期保存 month_offset、month_count 与起止 UTC 毫秒。Credit 用 `calendar::boundary_at` 从原锚点推算月边界，账务读取用 `covers`、退款用 `refund_allowed`。
 - `storage::guard` 将 SQL 布尔条件作为同一原子 batch 内的断言。用 `storage::commit` 提交 guard、余额或状态更新、审计、流水和收据。Guard 失败会回滚整批，业务模块回读最新状态区分过期、已购未来一期和版本冲突。禁止用批次外预读代替提交点条件。
 - `idempotency::ReceiptKey` 按调用服务、操作者和主体隔离键。同一作用域的活跃键只能用于同一路由，结算分段共享该路由。调用 `request_hash` 传入该键的作用域、明确目标 ID 和规范化业务参数。先鉴权，再查收据，摘要相同回放原状态和响应，摘要不同冲突。并发提交时将 guard、业务结果、审计和收据插入置于同一批次，竞争失败后回读收据。若匹配则用存储的状态和 JSON envelope 回放，若无收据再按提交点业务条件处理。清理按 expires_at 进行，事件去重行独立保留。
