@@ -135,6 +135,37 @@ Billing 每页都向 Auth 复核会话和平台 `AUDIT_READ`。Auth 授权端须
 - 调账成功返回 `data: {attemptId, reason, month, diffUnits, diffBps, disposition, refundLedgerId, originalCreditPeriodId, appliedCreditPeriodId, appliedTo, refundedUnits}`；`appliedTo` 为 `ORIGINAL_PERIOD` / `CURRENT_PERIOD`，`AUDIT_ONLY` 时为 null；`refundedUnits` 为该采购累计已退款金额。审计、周期变化、`billing_reconciliation_diff` 记录、`ADJUST_REFUND` 流水和幂等回执在同一 D1 批次提交，并按 `(attempt_id, reason)`、派生审计锚点与幂等键防重；同一载荷重放原响应，不同载荷返回 409 `IDEMPOTENCY_CONFLICT`。累计退款（含本次）不得超过原 `billed_units`，超过返回 400 `INVALID_REQUEST` 且不产生部分退款。
 - 配置或响应异常统一映射为 `503 AUTH_UNAVAILABLE` 或 `503 BILLING_UNAVAILABLE`。非私有入口或错误内部密钥在 Billing 返回 404。账务响应由 `http::json_response` 统一添加 no-store 和安全响应头。运行探针保留既有响应。
 
+### 采购增量聚合
+
+- 五分钟 Cron 的 `maintenance/rollup.rs` 在原有订单过期、Credit 同步与回执清理之后运行，共用 8000ms 预算并在每批提交前检查截止时间。按 `seq > last_seq ORDER BY billing_ai_procurement.seq ASC LIMIT 1000` 读取已提交的 `billing_ai_procurement`，单次最多 10 批（10,000 行），不足 1,000 行时本轮结束，满批继续至上限，剩余积压下一轮继续追平。`billing_rollup_cursor` 的 `job_name` 为 `ai_procurement_rollup`，缺省行视为 `last_seq = 0`。`seq` 与 `last_seq` 为 SQLite 有符号 64 位整数，统一以 `CAST(seq AS TEXT)` / `CAST(last_seq AS TEXT)` 读取为规范十进制字符串并在 Rust 解析为 64 位整数，以十进制 TEXT 参数配合 `CAST(? AS INTEGER)` 绑定；排序与比较始终使用表列数值语义，不经过 JS 安全整数限制，可无损推进超过 `2^53` 的游标。
+- 每批在单个 D1 批次内以游标守卫（缺省要求游标行不存在，存在要求 `last_seq = CAST(? AS INTEGER)` 与十进制参数相等）原子提交三部分：按 `occurred_at` 的 Asia/Shanghai 自然月和渠道、模型汇总到 `billing_ai_monthly_rollup`；按原 `credit_period_id`、`order_id` 汇总到 `billing_period_cost_rollup`；将 `last_seq` 推进至本批最大 `seq`。`updated_at` 使用本轮维护时间戳。月度 `platform_fault_micro_cny` 累加 `attribution = PLATFORM_FAULT` 的 `cost_micro_cny`，`hold_overrun_micro_cny` 与 `abort_risk_micro_cny` 分别累加对应列；其余 Token、调用数、成本、实扣单位与断流风险逐列累加。
+- 已存聚合值与增量均以 `CAST(... AS TEXT)` 读取到 Rust `i128` 计算并校验有符号 64 位范围后再 `CAST(? AS INTEGER)` 写入，游标写入同样使用十进制 TEXT 参数与 `CAST(? AS INTEGER)`；任一批次失败、约束失败或溢出会回滚该批全部月度、周期聚合与游标推进。游标并发冲突时重新读取游标与下一批记录，不重复计入已提交行。`seq` 空洞直接跳过；迟提交记录即使 `occurred_at` 属于更早的上海自然月，只要其 `seq` 大于游标仍会被汇总至正确月份。模型调用热路径不写统计表。
+- 常规五分钟内可见（依赖 Cron 调度）；积压多轮追平且不重不漏。管理总览读取聚合表，不读取未聚合的原始采购行估算成本。
+
+### 平台账务与毛利管理接口
+
+所有接口位于 `/internal/v1/admin`，只接受命名入口 `BillingInternal` 与 `X-Molis-Internal-Secret`，公开入口返回 `404`。请求必须携带服务端转发的 `Authorization: Bearer <access token>`；若出现 `Cookie`、`Origin`、`X-CSRF-Token` 或 `X-Actor-User-Id` 返回 `404 NOT_FOUND`。每次请求（含读取、写入与重放）都实时调用 AuthInternal `POST /internal/v1/platform/billing/authorize`（同 Bearer、共享密钥、`X-Request-Id`，JSON `{}`），仅接受 `200 data.{userId, permission}` 且 `permission = "PLATFORM_PERMISSION_WRITE"`；错误映射为 `401 UNAUTHENTICATED`、`401 SESSION_EXPIRED`、`403 FORBIDDEN`、`404 NOT_FOUND`；授权入口缺失、响应异常或权限不符统一为 `503 AUTH_UNAVAILABLE`。平台管理员可同时读写，普通用户、团队管理员与已撤权账号均被拒绝；授权不做缓存。写请求要求合法 `Idempotency-Key`，成功响应与审计、业务变更在同一 D1 批次持久化；幂等回执以平台管理员身份为作用域（`calling_service = "billing-admin"`、`actor_user_id = 管理员`、`operation = 管理操作`、`product = "WORK"`、`owner_kind = "USER"`、`owner_id = 管理员`、`idempotency_key`），不按目标订单的 `product/owner` 隔离；同一管理员、操作与键同目标同载荷返回原状态与响应（有效期 24 小时），同键但不同目标（含不同 `owner` 或 `product` 的订单）或不同载荷返回 `409 IDEMPOTENCY_CONFLICT` 且不改动目标数据。所有列表与详情严格校验查询参数：未知、重复、空值、超长、非法枚举、非法月份或非法游标返回 `400 INVALID_REQUEST`；分页 `limit` 为 1–100（默认 20），`cursor` 原样回传；金额、Token、积分单位与聚合结果均为十进制整数字符串。
+
+| 方法与路径 | 请求与成功 `data` |
+| --- | --- |
+| `GET /overview?month=YYYY-MM` | `month` 必填且为合法上海自然月。`data` 包含 `month, hasData, currency, targetMarginBps, pricingVersion, revenue{grossRevenueMinor, aiRevenueMinor, refundMinor, paymentFeeMinor, netRevenueMinor}, grossRevenueMinor, aiRevenueMinor, refundMinor, paymentFeeMinor, netRevenueMinor, grossMarginBps, netProfitMicroCny, totalCostMicroCny, totalCostMinor, costSource, estimated, missingProviders, costAttribution{userCostMicroCny, platformFaultCostMicroCny, holdOverrunMicroCny, abortRiskMicroCny}, budgetTokens{estimatedTotalTokens, actualTotalTokens, diff, overBudget}, providers[], rollupCursor, aggregationUpdatedAt`。见下方财务口径。 |
+| `PUT /statements/:month` | 请求体 `{statements:[{provider, actualCostMinor, currency, note?}]}`，1–100 项且 `provider` 唯一；`actualCostMinor` 为规范化非负十进制字符串，`currency` 为 1–8 位大写字母或数字，`note` 选填且不超过 200 个可打印字符。按 `(month, provider)` 原子 UPSERT，`updated_by` 为管理员、`updated_at` 为服务端业务时间。成功 `200 data.{month, savedAt, statements:[{provider, actualCostMinor, currency, note, updatedBy, updatedAt}]}`。审计 `billing.admin.statements.save`，目标为月份。 |
+| `GET /pricing` | 无查询参数。`data.{pricingVersion, currency, priceUnit, targetMarginBps, markupBps, markupMultiplier, unitsPerMicroCny, models:[{model, inputHitMicroCnyPerMillion, inputMissMicroCnyPerMillion, outputMicroCnyPerMillion, maxOutputTokens}]}`，数值价格以十进制字符串返回，倍率 `markupMultiplier = "1.15"`。 |
+| `GET /orders` | 允许 `limit, cursor, month, status, q, ownerKind, ownerId`。按 `created_at DESC, id DESC` 分页；`month` 匹配订单创建、支付、退款或服务期与该上海自然月相交；`status` 按当前有效状态（待支付超时视为 `EXPIRED`）；`q` 对订单号、主体、操作者、套餐及渠道支付号做大小写不敏感子串匹配。每项含订单字段 `id, product, ownerKind, ownerId, actorUserId, planId, planVersion, interval, currency, amountMinor, monthlyCredits, aiRevenueMinor, billingTimeZone, status, createdAt, paymentExpiresAt, paidAt, refundedAt, paymentProvider, providerPaymentId, servicePeriod, refundable, subscriptionId`，另含 `paymentFeeMinor` 与五分钟聚合 `costRollup{costMicroCny, callCount, updatedAt}`。 |
+| `GET /orders/:id` | 无查询参数。返回与列表相同的订单字段及 `subscription`, `creditPeriods[]`, `paymentEvents[]`, `paymentSummary{paymentFeeMinor, refundAmountMinor}`, `revenue{amountMinor, aiRevenueMinor, interval, periodRevenueMinor[]}`, `costRollup{costMicroCny, callCount, updatedAt, periods[]}`, `adjustments[]`。订单不存在返回 `404 NOT_FOUND`。 |
+| `POST /orders/:id/refund` | 请求体可省略或为 `{}`，要求 `Idempotency-Key`。复用整笔未来订单退款资格、strict start cutoff、`billing_payment_event` 事件幂等与 `ORDER_NOT_REFUNDABLE`（已生效或已退款订单返回 409）；成功后 `200 data` 为订单对象。审计操作 `billing.admin.order.refund`（`calling_service = "billing-admin"`，操作者为平台管理员，审计目标主体仍为订单主体）；回执按 `(calling_service="billing-admin", actor_user_id=管理员, operation="billing.admin.order.refund", product="WORK", owner=管理员, idempotency_key)` 作用域保存，请求摘要包含目标订单 ID 与载荷。 |
+| `GET /calls` | 允许 `limit, cursor, month, q, ownerKind, ownerId, actorUserId, orderId, provider, model, taskId, promptId, usageSource, attribution`。按 `occurred_at DESC, seq DESC` 分页。每项为采购明细字段：`attemptId, holdId, creditPeriodId, orderId, product, ownerKind, ownerId, actorUserId, taskId, promptId, provider, model, upstreamRequestId, pricingVersion, usageSource, attribution, estimatedInputTokens, estimatedOutputTokens, inputHitTokens, inputMissTokens, outputTokens, estimatedTotalTokens, actualTotalTokens, budgetTokenDiff, reservedUnits, billedUnits, releasedUnits, costMicroCny, holdOverrunMicroCny, abortRiskMicroCny, faultReason, occurredAt, createdAt`。`budgetTokenDiff = (hit + miss + output) - (estimatedInput + estimatedOutput)`，正值为超预算。 |
+| `GET /calls/:attemptId` | 无查询参数。返回上述采购字段，并附 `hold`（冻结结案快照）、`creditPeriod`、`order`（订单摘要）与 `reconciliationDiffs[]`。不存在返回 `404 NOT_FOUND`。 |
+| `GET /abuse` | 允许 `limit, cursor, status, q, ownerKind, ownerId, actorUserId`；按 `updated_at DESC, id DESC` 分页；`q` 对状态 id、主体 id、操作者 id 做大小写不敏感子串匹配。`data.{items, nextCursor, timeZone:"Asia/Shanghai", dayKey, stats{totalCount, limitedCount, consecutiveAbortSubjects, consecutiveAbortsTotal, dailyRiskMicroCny, releasedCount}}`；`dailyRiskMicroCny` 仅汇总 `day_key` 等于服务端当前上海自然日的行。每个状态项含 `id, ownerKind, ownerId, actorUserId, dayKey, consecutiveAborts, dailyRiskMicroCny, status, policy, triggeredAt, triggerReason, releasedAt, releasedBy, updatedAt`。 |
+| `POST /abuse/:id/release` | 请求体可省略或为 `{}`，要求 `Idempotency-Key`。将限流状态置为 `NORMAL`/`NORMAL`，清零连续断流与当日风险，记录 `releasedAt`、`releasedBy`（平台管理员）与 `updatedAt`；已在 `NORMAL` 时返回 `changed: false` 且不改动原解除时间。成功 `200 data.{id, ownerKind, ownerId, actorUserId, dayKey, consecutiveAborts, dailyRiskMicroCny, status, policy, triggeredAt, triggerReason, releasedAt, releasedBy, updatedAt, changed}`。每次成功处理写审计 `billing.admin.abuse.release` 与幂等回执。不存在返回 `404 NOT_FOUND`。 |
+
+**财务口径**：
+
+- 月收入按 `billing_credit_period.starts_at` 所属 Asia/Shanghai 自然月确认。每期确认额取冻结的订单收入依据 `periodRevenueMinor`：月单为该订单 `amountMinor`，年单前 11 期各为 `amountMinor div 12`，末期另加 `amountMinor mod 12`，全年合计守恒；`aiRevenueMinor` 同时汇总各期冻结的月度 AI 面值。`refundMinor` 为 `refunded_at` 落在当月的 `REFUNDED` 订单整单 `amount_minor` 之和；`paymentFeeMinor` 为 `occurred_at` 落在当月的 `PAYMENT` 事件 `fee_minor` 之和（重复通知与退款事件为 0）。`netRevenueMinor = grossRevenueMinor - refundMinor - paymentFeeMinor`，可为负。
+- 成本以 `billing_ai_monthly_rollup` 的渠道、模型聚合为估算基础。每个有调用渠道或账单的 provider：存在 `billing_provider_statement` 时 `effectiveCostMicroCny = actual_cost_minor × 10000`（人民币分换算 micro_cny，实际账单替代而非叠加该渠道估算采购成本），否则等于该渠道各模型 `cost_micro_cny` 之和；`totalCostMicroCny` 为各 provider 有效成本之和，`totalCostMinor = (totalCostMicroCny + 5000) div 10000`（四舍五入到分）。`missingProviders` 列出有调用但未录入账单的渠道（字典序）；仅当其为空时 `costSource = "STATEMENT"` 且 `estimated = false`，否则 `costSource = "ESTIMATED_ROLLUP"` 且 `estimated = true`；无任何调用与账单时 `hasData = false`。`userCostMicroCny = totalCostMicroCny - platformFaultCostMicroCny - holdOverrunMicroCny`；`platformFaultCostMicroCny` 与 `holdOverrunMicroCny` 来自聚合采购归因；`abortRiskMicroCny` 为独立风险敞口，不加入总成本，避免重复加总。
+- `netProfitMicroCny = netRevenueMinor × 10000 - totalCostMicroCny`；`grossMarginBps` 为 `netProfitMicroCny / netRevenueMinor` 四舍五入（半数远离零）到整数基点，`netRevenueMinor <= 0` 时返回 `null` 表示不可计算，仍返回实际收支与成本。500 元满额样例（闲时 0%、手续费 3 元、损耗 10 元）净收入 497 元、成本 `500/1.15 + 10 ≈ 444.78` 元、毛利率 `1051 bps ≈ 10.51% ≥ 10%` 由 `admin/finance.rs` 单测与端到端测试验证。
+- `budgetTokens` 汇总当月聚合 Token 差：估算总 Token 为 `estimated_input_tokens + estimated_output_tokens`，实际总 Token 为 `input_hit_tokens + input_miss_tokens + output_tokens`，`diff` 为实际减估算（正值为超预算，可为负）；估算来源在调用列表与详情以 `usageSource` 逐条展示。`aggregationUpdatedAt` 取当月月度聚合与游标更新时间较大者，`rollupCursor` 返回 `lastSeq` 与 `updatedAt`，便于区分无记录、暂估与读取失败。
+
 ## Billing 模块
 
 工作代码位于 `worker/rust/src/`。各目录的 `mod.rs` 声明子模块并重导出入口。
@@ -148,7 +179,8 @@ Billing 每页都向 Auth 复核会话和平台 `AUDIT_READ`。Auth 授权端须
 | `credit/api.rs`、`credit/model.rs`、`credit/snapshot.rs`、`credit/periods.rs`、`credit/cleanup.rs` | 余额、流水、额度周期与定期清理 |
 | `credit/mutations/`、`credit/sql/` | 预扣、释放、结算、守恒调账及查询计划验收共用的 SQL |
 | `seats/` | 订阅容量、席位分配、回收和成员离队对账 |
-| `maintenance/runner.rs` | 定时维护编排、批量上限与运行时限 |
+| `maintenance/runner.rs`、`maintenance/rollup.rs` | 定时维护编排、批量上限、运行时限与采购增量聚合 |
+| `admin/` | 平台账务与毛利十个管理接口、财务计算、严格查询与授权边界 |
 | `testing/hooks.rs`、`testing/credit_fixture.rs` | `test-fixture` 构建专用的路由、时钟与故障注入 |
 | `runtime/` | Worker 绑定与 JS 运行时桥接 |
 
@@ -172,3 +204,6 @@ Billing 每页都向 Auth 复核会话和平台 `AUDIT_READ`。Auth 授权端须
 | 迟到结案对账 | `billing.credit.settle.reconciled` |
 | 结算（通用分段与 CAP_TO_HOLD）、主动释放、直扣 | `billing.credit.settle`、`billing.credit.release`、`billing.credit.consume` |
 | 守恒调账、调账未完成记录 | `billing.credit.adjust_refund`、`billing.credit.adjust_refund.incomplete` |
+| 平台管理月账单保存 | `billing.admin.statements.save` |
+| 平台管理订单退款 | `billing.admin.order.refund` |
+| 平台管理解除限流 | `billing.admin.abuse.release` |

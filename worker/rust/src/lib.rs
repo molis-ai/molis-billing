@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), deny(clippy::panic))]
 #![cfg_attr(not(test), deny(clippy::wildcard_imports))]
 
+mod admin;
 mod app;
 mod audit;
 mod catalog;

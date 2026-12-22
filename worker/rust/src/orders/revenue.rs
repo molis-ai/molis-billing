@@ -28,7 +28,7 @@ impl RevenueBasis {
 }
 
 /// Only the purchase price is spread over the term. AI face value is already monthly.
-pub(super) fn period_revenue(total: Amount, interval: Interval) -> ApiResult<Vec<Amount>> {
+pub(crate) fn period_revenue(total: Amount, interval: Interval) -> ApiResult<Vec<Amount>> {
     let months = interval.months();
     let count = i128::from(months);
     let base = total.wide() / count;
