@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use worker::{D1Database, D1PreparedStatement};
 
 use crate::core::{
@@ -26,6 +27,7 @@ pub(in crate::credit) struct Hold {
     pub(crate) released: Amount,
     pub(crate) expired: Amount,
     pub(crate) expires_at: i64,
+    pub(crate) renew_count: i64,
 }
 
 #[derive(Deserialize)]
@@ -43,7 +45,9 @@ pub(in crate::credit) struct HoldRow {
     pub(super) expired: Amount,
     pub(crate) expires_at: i64,
     pub(super) occurred_at: i64,
+    pub(super) created_at: i64,
     pub(super) version: i64,
+    pub(super) renew_count: i64,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
@@ -55,7 +59,7 @@ pub(super) enum HoldStatus {
 }
 
 impl HoldStatus {
-    const fn as_str(self) -> &'static str {
+    pub(in crate::credit) const fn as_str(self) -> &'static str {
         match self {
             Self::Open => "OPEN",
             Self::Closed => "CLOSED",
@@ -77,6 +81,7 @@ impl HoldRow {
             released: self.released,
             expired: self.expired,
             expires_at: self.expires_at,
+            renew_count: self.renew_count,
         }
     }
 
@@ -110,6 +115,38 @@ impl HoldRow {
                    integer(self.version)?])?,
         ])
     }
+
+    pub(super) fn update_renew(
+        &self,
+        db: &D1Database,
+        updated: &Hold,
+        now: i64,
+    ) -> ApiResult<[D1PreparedStatement; 2]> {
+        Ok([
+            guard(
+                db,
+                "EXISTS (SELECT 1 FROM billing_credit_hold WHERE id=? AND version=? AND status='OPEN' AND renew_count=?)",
+                &[
+                    self.id.as_str().into(),
+                    integer(self.version)?,
+                    integer(self.renew_count)?,
+                ],
+            )?,
+            prepare(
+                db,
+                "UPDATE billing_credit_hold
+                 SET expires_at=?, renew_count=?, updated_at=?, version=version+1
+                 WHERE id=? AND version=?",
+                &[
+                    integer(updated.expires_at)?,
+                    integer(updated.renew_count)?,
+                    integer(now)?,
+                    self.id.as_str().into(),
+                    integer(self.version)?,
+                ],
+            )?,
+        ])
+    }
 }
 
 pub(in crate::credit) async fn find_hold(
@@ -138,7 +175,8 @@ pub(in crate::credit) fn read_hold(
                     CAST(reserved AS TEXT) AS reserved,
                     CAST(settled AS TEXT) AS settled,
                     CAST(released AS TEXT) AS released,
-                    CAST(expired AS TEXT) AS expired, expires_at, occurred_at, version
+                    CAST(expired AS TEXT) AS expired, expires_at, occurred_at, created_at, version,
+                    renew_count
               FROM billing_credit_hold WHERE product=? AND owner_kind=? AND owner_id=? AND id=?",
         &values,
     )
@@ -150,17 +188,32 @@ impl Write<'_> {
         input: &HoldRequest,
         period: Option<CreditPeriod>,
     ) -> ApiResult<Mutation> {
-        if input.expires_at <= self.now {
+        let expires_at = input.expires_at(self.now)?;
+        if expires_at <= self.now {
             return Err(INVALID);
         }
         let scope = self.usage.scope();
-        let period = period.ok_or(INSUFFICIENT)?;
-        if period.status != "ACTIVE"
-            || period.expires_at <= self.now
-            || period.available < input.amount
-        {
-            return Err(INSUFFICIENT);
-        }
+        let period = match period {
+            Some(period)
+                if period.status == "ACTIVE"
+                    && period.expires_at > self.now
+                    && period.available >= input.amount =>
+            {
+                period
+            }
+            Some(period) => {
+                let available = if period.status == "ACTIVE" && period.expires_at > self.now {
+                    period.available
+                } else {
+                    Amount::ZERO
+                };
+                return Err(INSUFFICIENT.with_data(json!({ "available": available })));
+            }
+            None => {
+                return Err(INSUFFICIENT.with_data(json!({ "available": Amount::ZERO })));
+            }
+        };
+        let remaining_available = period.available.apply(-input.amount.wide())?;
         let hold = Hold {
             id: new_id(),
             credit_period_id: period.id.clone(),
@@ -171,7 +224,8 @@ impl Write<'_> {
             settled: Amount::ZERO,
             released: Amount::ZERO,
             expired: Amount::ZERO,
-            expires_at: input.expires_at,
+            expires_at,
+            renew_count: 0,
         };
         let mut values = vec![hold.id.as_str().into(), period.id.as_str().into()];
         values.extend(scope.values());
@@ -184,7 +238,7 @@ impl Write<'_> {
             decimal(input.amount),
             integer(self.usage.occurred_at)?,
             integer(self.now)?,
-            integer(input.expires_at)?,
+            integer(expires_at)?,
             integer(self.now)?,
         ]);
         let delta = Delta {
@@ -206,6 +260,7 @@ impl Write<'_> {
             delta,
             occurred_at: self.usage.occurred_at,
             amount: None,
+            remaining_available: Some(remaining_available),
         })
     }
 
@@ -224,6 +279,7 @@ impl Write<'_> {
             delta: Delta::default(),
             occurred_at: self.usage.occurred_at,
             amount: None,
+            remaining_available: None,
         };
         if row.status == HoldStatus::Open {
             let period = period.ok_or(ApiError::BILLING_UNAVAILABLE)?;

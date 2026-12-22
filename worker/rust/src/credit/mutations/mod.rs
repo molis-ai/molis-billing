@@ -1,6 +1,10 @@
-//! Credit usage writes and hold settlement.
+//! Credit usage writes, hold renewal, and settlement.
 
+mod abuse;
+mod cap_to_hold;
 mod holds;
+mod procurement;
+mod renew;
 mod runner;
 mod settlement;
 mod types;

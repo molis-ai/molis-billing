@@ -117,6 +117,7 @@ impl Write<'_> {
             delta,
             occurred_at: segment.occurred_at,
             amount: Some(segment.amount),
+            remaining_available: None,
         })
     }
 }

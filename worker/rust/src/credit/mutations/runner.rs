@@ -1,4 +1,3 @@
-use serde::Deserialize;
 use serde_json::{Value, json};
 use worker::{D1Database, Request};
 
@@ -21,17 +20,15 @@ use super::super::{
     snapshot,
 };
 use super::{
+    abuse::{self, AbuseRow},
+    cap_to_hold::CapRequest,
     holds::{HoldRow, find_hold, read_hold},
+    renew,
     types::{
-        ConsumeRequest, HoldRequest, INSUFFICIENT, INVALID, Operation, Segment, SettleRequest,
-        Usage,
+        AI_HOLD_TTL_MS, AuditDetails, CLOCK_TOLERANCE_MS, ConsumeRequest, HOLD_LIFETIME_MS,
+        HoldRequest, INSUFFICIENT, INVALID, Operation, Segment, SettleRequest, Usage,
     },
 };
-
-#[derive(Deserialize)]
-struct AuditDetails {
-    details_json: String,
-}
 
 pub(super) struct Write<'a> {
     pub(super) db: &'a D1Database,
@@ -64,7 +61,8 @@ pub(in crate::credit) async fn handle(
             let input: HoldRequest = parse(&body)?;
             input.usage.validate(now)?;
             check_amount(input.amount)?;
-            if !(input.usage.occurred_at + 1..=MAX_INTEGER).contains(&input.expires_at) {
+            let expires_at = input.expires_at(now)?;
+            if expires_at <= input.usage.occurred_at || expires_at > MAX_INTEGER {
                 return Err(INVALID);
             }
             authorize_new_team_usage(context, &input.usage).await?;
@@ -82,9 +80,30 @@ pub(in crate::credit) async fn handle(
                 .await
         }
         Route::SettleHold(id) => {
-            let input: SettleRequest = parse(&body)?;
-            input.usage.validate(now)?;
-            make(&input.usage).settle(id, &input.segments, &body).await
+            if body.get("mode").is_some() {
+                let input: CapRequest = parse(&body)?;
+                input.usage.validate(now)?;
+                let write = make(&input.usage);
+                let events = write.events;
+                write
+                    .settle_cap_to_hold(id, &input, &body)
+                    .await
+                    .inspect_err(|error| {
+                        events.credit("settle", input.requested_units, Some(error));
+                    })
+            } else {
+                let input: SettleRequest = parse(&body)?;
+                input.usage.validate(now)?;
+                make(&input.usage).settle(id, &input.segments, &body).await
+            }
+        }
+        Route::RenewHold(id) => {
+            let usage: Usage = parse(&body)?;
+            usage.validate(now)?;
+            let sequence = renew::parse_sequence(&usage.reference_id, &idempotency_key)?;
+            make(&usage)
+                .run(Operation::Renew(id, sequence), &body, None)
+                .await
         }
         Route::ReleaseHold(id) => {
             let usage: Usage = parse(&body)?;
@@ -132,7 +151,9 @@ impl Write<'_> {
         }
         for segment in segments {
             check_amount(segment.amount)?;
-            if !(0..=self.now).contains(&segment.occurred_at) {
+            if segment.occurred_at < 0
+                || segment.occurred_at > self.now.saturating_add(CLOCK_TOLERANCE_MS)
+            {
                 return Err(INVALID);
             }
         }
@@ -176,6 +197,7 @@ impl Write<'_> {
             Operation::Consume(input) => ("consume", input.amount),
             Operation::Settle(_, segment) => ("settle", segment.amount),
             Operation::Release(_) => ("release", Amount::ZERO),
+            Operation::Renew(..) => ("renew", Amount::ZERO),
         };
         self.commit_operation(operation, body, segment, action)
             .await
@@ -190,7 +212,7 @@ impl Write<'_> {
         action: &'static str,
     ) -> ApiResult<ApiReply> {
         let target = match operation {
-            Operation::Settle(id, _) | Operation::Release(id) => id,
+            Operation::Settle(id, _) | Operation::Release(id) | Operation::Renew(id, _) => id,
             _ => &self.usage.reference_id,
         };
         let name = segment.map_or_else(
@@ -225,7 +247,9 @@ impl Write<'_> {
             && matches!(operation, Operation::Hold(_) | Operation::Consume(_));
         for _ in 0..4 {
             let hold_id = match operation {
-                Operation::Settle(id, _) | Operation::Release(id) => Some(id),
+                Operation::Settle(id, _) | Operation::Release(id) | Operation::Renew(id, _) => {
+                    Some(id)
+                }
                 _ => None,
             };
             let at = match operation {
@@ -233,6 +257,7 @@ impl Write<'_> {
                 _ => self.usage.occurred_at,
             };
             let [timeout, archive, grant] = snapshot::probes(self.db, &scope, self.now)?;
+            let abuse_read = abuse::read(self.db, scope.owner, &self.usage.actor_user_id)?;
             let audit_read = match durable_audit.as_deref() {
                 Some(id) => prepare(
                     self.db,
@@ -268,6 +293,7 @@ impl Write<'_> {
                 held_period,
                 period,
                 seat,
+                abuse,
             ] = storage::batch_read(
                 self.db,
                 [
@@ -289,6 +315,7 @@ impl Write<'_> {
                     } else {
                         self.db.prepare("SELECT 1 AS present")
                     },
+                    abuse_read,
                 ],
             )
             .await?;
@@ -341,6 +368,14 @@ impl Write<'_> {
                 return Ok(reply);
             }
             let period = storage::first_row(&period)?;
+            let renew_capped = match operation {
+                Operation::Renew(..) => row.as_ref().is_some_and(|hold| {
+                    hold.created_at
+                        .checked_add(HOLD_LIFETIME_MS)
+                        .is_some_and(|end| self.now.saturating_add(AI_HOLD_TTL_MS) >= end)
+                }),
+                _ => false,
+            };
 
             let planned = match operation {
                 Operation::Hold(input) => self.open(input, period),
@@ -354,6 +389,9 @@ impl Write<'_> {
                         period,
                     )
                     .await
+                }
+                Operation::Renew(_, sequence) => {
+                    self.renew(&row.ok_or(ApiError::NOT_FOUND)?, sequence)
                 }
             };
             let mutation = match planned {
@@ -375,6 +413,14 @@ impl Write<'_> {
                 Operation::Release(_) => Amount::checked(-mutation.delta.reserved)?,
                 Operation::Consume(input) => input.amount,
                 Operation::Settle(_, segment) => segment.amount,
+                Operation::Renew(..) => Amount::ZERO,
+            };
+            let renew_event = match operation {
+                Operation::Renew(..) => mutation
+                    .hold
+                    .as_ref()
+                    .map(|hold| (hold.renew_count, hold.expires_at)),
+                _ => None,
             };
             let audit_id = durable_audit.clone().unwrap_or_else(new_id);
             let ledger_id = new_id();
@@ -383,8 +429,16 @@ impl Write<'_> {
             } else {
                 200
             };
+            let abuse_policy = abuse::policy_name(storage::first_row::<AbuseRow>(&abuse)?.as_ref());
             let mut response = if status == 201 {
-                json!({ "data": { "hold": mutation.hold } })
+                let remaining = mutation.remaining_available.unwrap_or(Amount::ZERO);
+                json!({
+                    "data": {
+                        "hold": mutation.hold,
+                        "remainingAvailable": remaining,
+                        "abusePolicy": abuse_policy,
+                    }
+                })
             } else {
                 let settled = mutation.amount.map(|amount| {
                     json!({
@@ -458,6 +512,9 @@ impl Write<'_> {
                 Ok(_) => {
                     if mutation.period_id.is_some() {
                         self.events.credit(action, amount, None);
+                    } else if let Some((renew_count, expires_at)) = renew_event {
+                        self.events
+                            .renew(renew_count, expires_at, renew_capped, None);
                     }
                     if pending
                         && segment.is_some_and(|(_, last)| last)

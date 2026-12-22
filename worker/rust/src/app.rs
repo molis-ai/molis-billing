@@ -48,6 +48,7 @@ pub(crate) enum Route<'a> {
     RevokeSeat(&'a str),
     PlatformAudit,
     CreateHold,
+    RenewHold(&'a str),
     SettleHold(&'a str),
     ReleaseHold(&'a str),
     Consume,
@@ -125,6 +126,7 @@ impl Route<'_> {
             Self::RevokeSeat(_) => "/api/v1/seats/{id}/revoke",
             Self::PlatformAudit => "/internal/v1/audit-events",
             Self::CreateHold => "/internal/v1/credits/holds",
+            Self::RenewHold(_) => "/internal/v1/credits/holds/{id}/renew",
             Self::SettleHold(_) => "/internal/v1/credits/holds/{id}/settle",
             Self::ReleaseHold(_) => "/internal/v1/credits/holds/{id}/release",
             Self::Consume => "/internal/v1/credits/consume",
@@ -167,6 +169,9 @@ fn route(method: Method, path: &str) -> Route<'_> {
         }
         (Method::Get, ["", "internal", "v1", "audit-events"]) => Route::PlatformAudit,
         (Method::Post, ["", "internal", "v1", "credits", "holds"]) => Route::CreateHold,
+        (Method::Post, ["", "internal", "v1", "credits", "holds", id, "renew"]) if valid_id(id) => {
+            Route::RenewHold(id)
+        }
         (Method::Post, ["", "internal", "v1", "credits", "holds", id, "settle"])
             if valid_id(id) =>
         {
@@ -314,9 +319,11 @@ async fn dispatch(
             webhook(Orders::new(&db, &context), provider, request, &context).await
         }
         Route::PlatformAudit => audit::handle(&request, &context).await,
-        Route::CreateHold | Route::SettleHold(_) | Route::ReleaseHold(_) | Route::Consume => {
-            credit::handle_internal(route, request, &context).await
-        }
+        Route::CreateHold
+        | Route::RenewHold(_)
+        | Route::SettleHold(_)
+        | Route::ReleaseHold(_)
+        | Route::Consume => credit::handle_internal(route, request, &context).await,
         route => {
             let access =
                 route
