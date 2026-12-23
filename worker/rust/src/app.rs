@@ -9,7 +9,7 @@ use crate::core::{
     storage,
 };
 use crate::{
-    audit, catalog, credit,
+    admin, audit, catalog, credit,
     orders::{Orders, webhook},
     seats,
 };
@@ -48,9 +48,21 @@ pub(crate) enum Route<'a> {
     RevokeSeat(&'a str),
     PlatformAudit,
     CreateHold,
+    RenewHold(&'a str),
     SettleHold(&'a str),
     ReleaseHold(&'a str),
     Consume,
+    AdjustRefund,
+    AdminOverview,
+    AdminStatements(&'a str),
+    AdminPricing,
+    AdminOrders,
+    AdminOrder(&'a str),
+    AdminOrderRefund(&'a str),
+    AdminCalls,
+    AdminCall(&'a str),
+    AdminAbuse,
+    AdminAbuseRelease(&'a str),
     Webhook(&'a str),
     NotFound,
 }
@@ -125,9 +137,21 @@ impl Route<'_> {
             Self::RevokeSeat(_) => "/api/v1/seats/{id}/revoke",
             Self::PlatformAudit => "/internal/v1/audit-events",
             Self::CreateHold => "/internal/v1/credits/holds",
+            Self::RenewHold(_) => "/internal/v1/credits/holds/{id}/renew",
             Self::SettleHold(_) => "/internal/v1/credits/holds/{id}/settle",
             Self::ReleaseHold(_) => "/internal/v1/credits/holds/{id}/release",
             Self::Consume => "/internal/v1/credits/consume",
+            Self::AdjustRefund => "/internal/v1/credits/adjust-refund",
+            Self::AdminOverview => "/internal/v1/admin/overview",
+            Self::AdminStatements(_) => "/internal/v1/admin/statements/{month}",
+            Self::AdminPricing => "/internal/v1/admin/pricing",
+            Self::AdminOrders => "/internal/v1/admin/orders",
+            Self::AdminOrder(_) => "/internal/v1/admin/orders/{id}",
+            Self::AdminOrderRefund(_) => "/internal/v1/admin/orders/{id}/refund",
+            Self::AdminCalls => "/internal/v1/admin/calls",
+            Self::AdminCall(_) => "/internal/v1/admin/calls/{attemptId}",
+            Self::AdminAbuse => "/internal/v1/admin/abuse",
+            Self::AdminAbuseRelease(_) => "/internal/v1/admin/abuse/{id}/release",
             Self::Webhook(_) => "/api/v1/webhooks/{provider}",
             Self::NotFound => "not_found",
         }
@@ -167,6 +191,9 @@ fn route(method: Method, path: &str) -> Route<'_> {
         }
         (Method::Get, ["", "internal", "v1", "audit-events"]) => Route::PlatformAudit,
         (Method::Post, ["", "internal", "v1", "credits", "holds"]) => Route::CreateHold,
+        (Method::Post, ["", "internal", "v1", "credits", "holds", id, "renew"]) if valid_id(id) => {
+            Route::RenewHold(id)
+        }
         (Method::Post, ["", "internal", "v1", "credits", "holds", id, "settle"])
             if valid_id(id) =>
         {
@@ -178,6 +205,27 @@ fn route(method: Method, path: &str) -> Route<'_> {
             Route::ReleaseHold(id)
         }
         (Method::Post, ["", "internal", "v1", "credits", "consume"]) => Route::Consume,
+        (Method::Post, ["", "internal", "v1", "credits", "adjust-refund"]) => Route::AdjustRefund,
+        (Method::Get, ["", "internal", "v1", "admin", "overview"]) => Route::AdminOverview,
+        (Method::Put, ["", "internal", "v1", "admin", "statements", month]) if valid_id(month) => {
+            Route::AdminStatements(month)
+        }
+        (Method::Get, ["", "internal", "v1", "admin", "pricing"]) => Route::AdminPricing,
+        (Method::Get, ["", "internal", "v1", "admin", "orders"]) => Route::AdminOrders,
+        (Method::Get, ["", "internal", "v1", "admin", "orders", id]) if valid_id(id) => {
+            Route::AdminOrder(id)
+        }
+        (Method::Post, ["", "internal", "v1", "admin", "orders", id, "refund"]) if valid_id(id) => {
+            Route::AdminOrderRefund(id)
+        }
+        (Method::Get, ["", "internal", "v1", "admin", "calls"]) => Route::AdminCalls,
+        (Method::Get, ["", "internal", "v1", "admin", "calls", attempt]) if valid_id(attempt) => {
+            Route::AdminCall(attempt)
+        }
+        (Method::Get, ["", "internal", "v1", "admin", "abuse"]) => Route::AdminAbuse,
+        (Method::Post, ["", "internal", "v1", "admin", "abuse", id, "release"]) if valid_id(id) => {
+            Route::AdminAbuseRelease(id)
+        }
         (Method::Post, ["", "api", "v1", "webhooks", provider]) if valid_id(provider) => {
             Route::Webhook(provider)
         }
@@ -197,7 +245,7 @@ pub(crate) async fn handle(request: Request, env: Env) -> Result<Response> {
             Route::CreateOrder => Some(("created", "none")),
             #[cfg(feature = "mock-payment")]
             Route::MockPay(_) => Some(("paid", "mock")),
-            Route::Refund(_) => Some((
+            Route::Refund(_) | Route::AdminOrderRefund(_) => Some((
                 "refunded",
                 if logging::environment(&env) == "prod" {
                     "none"
@@ -314,9 +362,22 @@ async fn dispatch(
             webhook(Orders::new(&db, &context), provider, request, &context).await
         }
         Route::PlatformAudit => audit::handle(&request, &context).await,
-        Route::CreateHold | Route::SettleHold(_) | Route::ReleaseHold(_) | Route::Consume => {
-            credit::handle_internal(route, request, &context).await
-        }
+        Route::CreateHold
+        | Route::RenewHold(_)
+        | Route::SettleHold(_)
+        | Route::ReleaseHold(_)
+        | Route::Consume
+        | Route::AdjustRefund => credit::handle_internal(route, request, &context).await,
+        Route::AdminOverview
+        | Route::AdminStatements(_)
+        | Route::AdminPricing
+        | Route::AdminOrders
+        | Route::AdminOrder(_)
+        | Route::AdminOrderRefund(_)
+        | Route::AdminCalls
+        | Route::AdminCall(_)
+        | Route::AdminAbuse
+        | Route::AdminAbuseRelease(_) => admin::handle(route, request, &context).await,
         route => {
             let access =
                 route
@@ -449,5 +510,33 @@ mod tests {
             Route::NotFound
         );
         assert_eq!(route(Method::Get, "/api/v1/unknown"), Route::NotFound);
+        assert_eq!(
+            route(Method::Get, "/internal/v1/admin/overview"),
+            Route::AdminOverview
+        );
+        assert_eq!(
+            route(Method::Put, "/internal/v1/admin/statements/2027-01"),
+            Route::AdminStatements("2027-01")
+        );
+        assert_eq!(
+            route(Method::Post, "/internal/v1/admin/orders/o-1/refund"),
+            Route::AdminOrderRefund("o-1")
+        );
+        assert_eq!(
+            route(Method::Get, "/internal/v1/admin/calls/attempt-1"),
+            Route::AdminCall("attempt-1")
+        );
+        assert_eq!(
+            route(Method::Post, "/internal/v1/admin/abuse/abuse-1/release"),
+            Route::AdminAbuseRelease("abuse-1")
+        );
+        assert_eq!(
+            route(Method::Get, "/internal/v1/admin/orders/o-1/refund"),
+            Route::NotFound
+        );
+        assert_eq!(
+            route(Method::Post, "/internal/v1/admin/statements/2027-01"),
+            Route::NotFound
+        );
     }
 }

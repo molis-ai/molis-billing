@@ -16,6 +16,8 @@ use crate::core::{
 const VERIFY_SUBJECT: &str = "/internal/v1/subjects/verify";
 const VERIFY_MEMBERS: &str = "/internal/v1/tenants/members/verify";
 const AUTHORIZE_AUDIT: &str = "/internal/v1/platform/audit/authorize";
+const AUTHORIZE_ADMIN: &str = "/internal/v1/platform/billing/authorize";
+const ADMIN_PERMISSION: &str = "PLATFORM_PERMISSION_WRITE";
 const INTERNAL_HEADER: &str = "X-Molis-Internal-Secret";
 
 #[wasm_bindgen(module = "/src/runtime/foundation.js")]
@@ -272,6 +274,33 @@ pub(crate) async fn authorize_platform_audit(
 }
 
 /// New team usage requires current membership. The private caller supplies the actor.
+pub(crate) async fn authorize_platform_admin(
+    request: &Request,
+    env: &Env,
+    request_id: &str,
+) -> ApiResult<String> {
+    let data = call_auth(
+        env,
+        AUTHORIZE_ADMIN,
+        &bearer(request)?,
+        json!({}),
+        request_id,
+    )
+    .await
+    .map_err(|failure| match failure {
+        // A missing private authorization route is an unavailable dependency.
+        failure if failure == ApiError::NOT_FOUND => ApiError::AUTH_UNAVAILABLE,
+        failure => failure,
+    })?;
+    let Some(user_id) = data["userId"].as_str().filter(|id| valid_id(id)) else {
+        return Err(ApiError::AUTH_UNAVAILABLE);
+    };
+    if data["permission"] != ADMIN_PERMISSION {
+        return Err(ApiError::AUTH_UNAVAILABLE);
+    }
+    Ok(user_id.to_owned())
+}
+
 pub(crate) async fn require_active_tenant_member(
     env: &Env,
     tenant_id: &str,
@@ -399,6 +428,7 @@ async fn call_auth_request(
                     VERIFY_SUBJECT => "authorize_user",
                     VERIFY_MEMBERS => "verify_members",
                     policy::POLICY_PATH => "load_role_policy",
+                    AUTHORIZE_ADMIN => "authorize_platform_admin",
                     _ => "authorize_platform_audit",
                 }),
             ),

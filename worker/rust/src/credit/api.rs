@@ -10,6 +10,7 @@ use crate::{
         logging::RequestEvents,
         pagination::Page,
         storage::{integer, prepare},
+        units::{Amount, Signed},
     },
 };
 
@@ -37,10 +38,10 @@ pub(crate) async fn handle_user(
             };
             json!({
                 "product": scope.product, "ownerKind": scope.owner.kind, "ownerId": scope.owner.id,
-                "available": period.as_ref().map_or(0, |row| row.available),
-                "granted": period.as_ref().map_or(0, |row| row.granted),
-                "reserved": period.as_ref().map_or(0, |row| row.reserved),
-                "consumed": period.as_ref().map_or(0, |row| row.consumed),
+                "available": period.as_ref().map_or(Amount::ZERO, |row| row.available),
+                "granted": period.as_ref().map_or(Amount::ZERO, |row| row.granted),
+                "reserved": period.as_ref().map_or(Amount::ZERO, |row| row.reserved),
+                "consumed": period.as_ref().map_or(Amount::ZERO, |row| row.consumed),
                 "currentCreditPeriod": period.map(|row| json!({
                     "startsAt": row.starts_at, "expiresAt": row.expires_at
                 })),
@@ -68,11 +69,11 @@ struct LedgerItem {
     kind: String,
     credit_period_id: String,
     hold_id: Option<String>,
-    delta_granted: i64,
-    delta_available: i64,
-    delta_reserved: i64,
-    delta_consumed: i64,
-    delta_expired: i64,
+    delta_granted: Signed,
+    delta_available: Signed,
+    delta_reserved: Signed,
+    delta_consumed: Signed,
+    delta_expired: Signed,
     reference_id: Option<String>,
     actor_user_id: Option<String>,
     calling_service: String,
@@ -88,8 +89,11 @@ async fn ledger(
     page: Page,
 ) -> ApiResult<Value> {
     let mut sql = String::from(
-        "SELECT id, kind, credit_period_id, hold_id, delta_granted, delta_available, delta_reserved,
-                delta_consumed, delta_expired, reference_id, actor_user_id, calling_service,
+        "SELECT id, kind, credit_period_id, hold_id, CAST(delta_granted AS TEXT) AS delta_granted,
+                CAST(delta_available AS TEXT) AS delta_available,
+                CAST(delta_reserved AS TEXT) AS delta_reserved,
+                CAST(delta_consumed AS TEXT) AS delta_consumed,
+                CAST(delta_expired AS TEXT) AS delta_expired, reference_id, actor_user_id, calling_service,
                 request_id, occurred_at, created_at
          FROM billing_credit_ledger WHERE product=? AND owner_kind=? AND owner_id=?",
     );

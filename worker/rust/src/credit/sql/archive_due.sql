@@ -1,4 +1,5 @@
-SELECT id, starts_at, expires_at, granted, available, reserved, consumed, version, status
+SELECT id, starts_at, expires_at, CAST(granted AS TEXT) AS granted, CAST(available AS TEXT) AS available,
+       CAST(reserved AS TEXT) AS reserved, CAST(consumed AS TEXT) AS consumed, CAST(expired AS TEXT) AS expired, version, status
 FROM billing_credit_period
 WHERE product=? AND owner_kind=? AND owner_id=? AND status='ACTIVE' AND expires_at<=?
 ORDER BY expires_at, id

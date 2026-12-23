@@ -320,7 +320,7 @@ impl Seats<'_> {
         if seats.iter().any(|seat| seat.user_id == target) {
             return Err(ApiError::SEAT_ALREADY_ASSIGNED);
         }
-        if i64::try_from(seats.len()).unwrap_or(i64::MAX) >= limit {
+        if i128::try_from(seats.len()).map_err(|_| ApiError::BILLING_UNAVAILABLE)? >= limit.wide() {
             return Err(ApiError::SEAT_LIMIT_REACHED);
         }
         Ok(())

@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use worker::Env;
 
-use super::http::ApiError;
+use super::{http::ApiError, units::Amount};
 
 pub(crate) fn environment(env: &Env) -> &'static str {
     match env
@@ -85,7 +85,7 @@ impl<'a> RequestEvents<'a> {
         );
     }
 
-    pub(crate) fn credit(self, action: &'static str, amount: i64, error: Option<&ApiError>) {
+    pub(crate) fn credit(self, action: &'static str, amount: Amount, error: Option<&ApiError>) {
         event(
             "billing.credit.event",
             self.env,
@@ -100,7 +100,63 @@ impl<'a> RequestEvents<'a> {
                     "error_code",
                     json!(error.map_or("none", |error| error.code)),
                 ),
-                ("amount", json!(amount.max(0))),
+                ("amount", json!(amount)),
+            ],
+            error.is_some_and(|error| error.status >= 500),
+        );
+    }
+
+    pub(crate) fn renew(
+        self,
+        renew_count: i64,
+        expires_at: i64,
+        capped: bool,
+        error: Option<&ApiError>,
+    ) {
+        event(
+            "billing.credit.renew",
+            self.env,
+            self.id,
+            [
+                ("action", json!("renew")),
+                (
+                    "outcome",
+                    json!(if error.is_some() { "failed" } else { "success" }),
+                ),
+                (
+                    "error_code",
+                    json!(error.map_or("none", |error| error.code)),
+                ),
+                ("renew_count", json!(renew_count)),
+                ("expires_at", json!(expires_at)),
+                ("capped", json!(capped)),
+            ],
+            error.is_some_and(|error| error.status >= 500),
+        );
+    }
+
+    pub(crate) fn reconcile(
+        self,
+        reason: &'static str,
+        requested_units: Amount,
+        error: Option<&ApiError>,
+    ) {
+        event(
+            "billing.credit.reconcile",
+            self.env,
+            self.id,
+            [
+                ("action", json!("reconcile")),
+                (
+                    "outcome",
+                    json!(if error.is_some() { "failed" } else { "success" }),
+                ),
+                (
+                    "error_code",
+                    json!(error.map_or("none", |error| error.code)),
+                ),
+                ("reason", json!(reason)),
+                ("requested_units", json!(requested_units)),
             ],
             error.is_some_and(|error| error.status >= 500),
         );

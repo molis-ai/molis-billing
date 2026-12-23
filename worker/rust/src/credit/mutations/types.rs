@@ -4,7 +4,8 @@ use worker::{D1Database, D1PreparedStatement};
 use crate::core::{
     http::{ApiError, ApiResult, valid_id},
     identity::{Owner, OwnerKind},
-    storage::{guard, integer, prepare},
+    storage::{decimal, guard, integer, prepare},
+    units::Amount,
 };
 
 use super::super::model::{CreditPeriod, CreditScope, Delta, SYSTEM};
@@ -12,6 +13,10 @@ use super::holds::Hold;
 
 pub(super) const INSUFFICIENT: ApiError = ApiError::INSUFFICIENT_CREDITS;
 pub(super) const INVALID: ApiError = ApiError::INVALID_REQUEST;
+pub(super) const CLOCK_TOLERANCE_MS: i64 = 5_000;
+pub(super) const AI_HOLD_TTL_MS: i64 = 180_000;
+pub(super) const HOLD_LIFETIME_MS: i64 = 900_000;
+pub(super) const MAX_RENEWALS: i64 = 15;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -29,8 +34,8 @@ pub(super) struct Usage {
 pub(super) struct HoldRequest {
     #[serde(flatten)]
     pub(super) usage: Usage,
-    pub(super) amount: i64,
-    pub(super) expires_at: i64,
+    pub(super) amount: Amount,
+    pub(super) expires_at: Option<i64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -38,14 +43,14 @@ pub(super) struct HoldRequest {
 pub(super) struct ConsumeRequest {
     #[serde(flatten)]
     pub(super) usage: Usage,
-    pub(super) amount: i64,
+    pub(super) amount: Amount,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Segment {
     pub(super) occurred_at: i64,
-    pub(super) amount: i64,
+    pub(super) amount: Amount,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -56,6 +61,11 @@ pub(super) struct SettleRequest {
     pub(super) segments: Vec<Segment>,
 }
 
+#[derive(Deserialize)]
+pub(super) struct AuditDetails {
+    pub(super) details_json: String,
+}
+
 impl Usage {
     pub(super) fn validate(&self, now: i64) -> ApiResult<()> {
         if self.product != "WORK"
@@ -64,7 +74,8 @@ impl Usage {
             || !valid_id(&self.actor_user_id)
             || !valid_id(&self.owner.id)
             || !valid_id(&self.reference_id)
-            || !(0..=now).contains(&self.occurred_at)
+            || self.occurred_at < 0
+            || self.occurred_at > now.saturating_add(CLOCK_TOLERANCE_MS)
         {
             return Err(INVALID);
         }
@@ -82,11 +93,24 @@ impl Usage {
     }
 }
 
+impl HoldRequest {
+    pub(super) fn expires_at(&self, now: i64) -> ApiResult<i64> {
+        self.expires_at.map_or_else(
+            || {
+                now.checked_add(AI_HOLD_TTL_MS)
+                    .ok_or(ApiError::BILLING_UNAVAILABLE)
+            },
+            Ok,
+        )
+    }
+}
+
 pub(super) enum Operation<'a> {
     Hold(&'a HoldRequest),
     Consume(&'a ConsumeRequest),
     Settle(&'a str, Segment),
     Release(&'a str),
+    Renew(&'a str, i64),
 }
 
 impl Operation<'_> {
@@ -96,6 +120,7 @@ impl Operation<'_> {
             Self::Consume(_) => "billing.credit.consume",
             Self::Settle(..) => "billing.credit.settle",
             Self::Release(_) => "billing.credit.release",
+            Self::Renew(..) => "billing.credit.hold.renew",
         }
     }
 }
@@ -108,11 +133,12 @@ pub(super) struct Mutation {
     pub(super) kind: &'static str,
     pub(super) delta: Delta,
     pub(super) occurred_at: i64,
-    pub(super) amount: Option<i64>,
+    pub(super) amount: Option<Amount>,
+    pub(super) remaining_available: Option<Amount>,
 }
 
 impl Mutation {
-    pub(super) fn debit(period: &CreditPeriod, at: i64, amount: i64, delta: Delta) -> Self {
+    pub(super) fn debit(period: &CreditPeriod, at: i64, amount: Amount, delta: Delta) -> Self {
         Self {
             statements: Vec::new(),
             period_id: Some(period.id.clone()),
@@ -122,6 +148,7 @@ impl Mutation {
             delta,
             occurred_at: at,
             amount: Some(amount),
+            remaining_available: None,
         }
     }
 }
@@ -133,12 +160,32 @@ pub(in crate::credit) fn update_period(
     now: i64,
 ) -> ApiResult<[D1PreparedStatement; 2]> {
     Ok([
-        guard(db, "EXISTS (SELECT 1 FROM billing_credit_period WHERE id=? AND version=? AND status=?)",
-              &[period.id.as_str().into(), integer(period.version)?, period.status.as_str().into()])?,
-        prepare(db, "UPDATE billing_credit_period
-                  SET available=available+?, reserved=reserved+?, consumed=consumed+?, expired=expired+?,
-                      updated_at=?, version=version+1 WHERE id=? AND version=?",
-             &[integer(delta.available)?, integer(delta.reserved)?, integer(delta.consumed)?, integer(delta.expired)?,
-               integer(now)?, period.id.as_str().into(), integer(period.version)?])?,
+        guard(
+            db,
+            "EXISTS (SELECT 1 FROM billing_credit_period WHERE id=? AND version=? AND status=?)",
+            &[
+                period.id.as_str().into(),
+                integer(period.version)?,
+                period.status.as_str().into(),
+            ],
+        )?,
+        prepare(
+            db,
+            "UPDATE billing_credit_period
+                  SET granted=CAST(? AS INTEGER), available=CAST(? AS INTEGER),
+                      reserved=CAST(? AS INTEGER), consumed=CAST(? AS INTEGER),
+                      expired=CAST(? AS INTEGER), updated_at=?, version=version+1
+                  WHERE id=? AND version=?",
+            &[
+                decimal(period.granted.apply(delta.granted)?),
+                decimal(period.available.apply(delta.available)?),
+                decimal(period.reserved.apply(delta.reserved)?),
+                decimal(period.consumed.apply(delta.consumed)?),
+                decimal(period.expired.apply(delta.expired)?),
+                integer(now)?,
+                period.id.as_str().into(),
+                integer(period.version)?,
+            ],
+        )?,
     ])
 }

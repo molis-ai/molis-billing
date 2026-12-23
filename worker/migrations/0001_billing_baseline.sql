@@ -7,7 +7,9 @@ CREATE TABLE billing_plan_version (
   currency TEXT NOT NULL,
   monthly_price_minor INTEGER NOT NULL CHECK (monthly_price_minor >= 0),
   yearly_price_minor INTEGER NOT NULL CHECK (yearly_price_minor >= 0),
+  -- Credit quantities use 10^-8 credit units.
   monthly_credits INTEGER NOT NULL CHECK (monthly_credits >= 0),
+  ai_revenue_minor INTEGER NOT NULL DEFAULT 0 CHECK (ai_revenue_minor >= 0),
   created_at INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (plan_id, plan_version)
 ) STRICT;
@@ -102,6 +104,7 @@ CREATE TABLE billing_order (
   currency TEXT NOT NULL,
   amount_minor INTEGER NOT NULL CHECK (amount_minor >= 0),
   monthly_credits INTEGER NOT NULL CHECK (monthly_credits >= 0),
+  ai_revenue_minor INTEGER NOT NULL DEFAULT 0 CHECK (ai_revenue_minor >= 0),
   billing_time_zone TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('PENDING_PAYMENT', 'EXPIRED', 'PAID', 'REFUNDED')),
   created_at INTEGER NOT NULL,
@@ -135,10 +138,33 @@ WHEN NOT EXISTS (
   SELECT 1 FROM billing_plan_version v
   WHERE v.plan_id = NEW.plan_id AND v.plan_version = NEW.plan_version
     AND v.currency = NEW.currency AND v.monthly_credits = NEW.monthly_credits
+    AND (NEW.ai_revenue_minor = 0 OR NEW.ai_revenue_minor = v.ai_revenue_minor)
     AND NEW.amount_minor = CASE NEW.interval
       WHEN 'MONTH' THEN v.monthly_price_minor WHEN 'YEAR' THEN v.yearly_price_minor END
 ) BEGIN
   SELECT RAISE(ABORT, 'billing order quote differs from its plan version');
+END;
+
+-- Capture the monthly AI revenue from the purchased immutable plan version.
+CREATE TRIGGER billing_order_revenue_snapshot
+AFTER INSERT ON billing_order
+WHEN NEW.ai_revenue_minor = 0 BEGIN
+  UPDATE billing_order SET ai_revenue_minor = (
+    SELECT ai_revenue_minor FROM billing_plan_version
+    WHERE plan_id = NEW.plan_id AND plan_version = NEW.plan_version
+  ) WHERE id = NEW.id AND EXISTS (
+    SELECT 1 FROM billing_plan_version
+    WHERE plan_id = NEW.plan_id AND plan_version = NEW.plan_version AND ai_revenue_minor > 0
+  );
+END;
+
+CREATE TRIGGER billing_order_revenue_immutable
+BEFORE UPDATE OF ai_revenue_minor ON billing_order
+WHEN NOT (OLD.ai_revenue_minor = 0 AND NEW.ai_revenue_minor > 0 AND NEW.ai_revenue_minor = (
+  SELECT ai_revenue_minor FROM billing_plan_version
+  WHERE plan_id = OLD.plan_id AND plan_version = OLD.plan_version
+)) BEGIN
+  SELECT RAISE(ABORT, 'billing order quote is immutable');
 END;
 
 CREATE TRIGGER billing_order_quote_immutable
@@ -204,6 +230,7 @@ CREATE TABLE billing_payment_event (
   provider_payment_id TEXT NOT NULL,
   order_id TEXT NOT NULL REFERENCES billing_order (id),
   amount_minor INTEGER NOT NULL CHECK (amount_minor >= 0),
+  fee_minor INTEGER NOT NULL DEFAULT 0 CHECK (fee_minor >= 0),
   currency TEXT NOT NULL,
   request_hash TEXT NOT NULL CHECK (length(request_hash) = 64),
   response_json TEXT NOT NULL CHECK (json_valid(response_json)),
@@ -225,6 +252,7 @@ CREATE TABLE billing_credit_period (
   starts_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL CHECK (expires_at > starts_at),
   status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'EXPIRED', 'REVOKED')),
+  -- All credit balances, hold amounts and ledger deltas are in 10^-8 credit units.
   granted INTEGER NOT NULL CHECK (granted >= 0),
   available INTEGER NOT NULL CHECK (available >= 0),
   reserved INTEGER NOT NULL CHECK (reserved >= 0),
@@ -267,6 +295,7 @@ CREATE TABLE billing_credit_hold (
   expires_at INTEGER NOT NULL CHECK (expires_at > created_at),
   updated_at INTEGER NOT NULL,
   version INTEGER NOT NULL DEFAULT 1 CHECK (version > 0),
+  renew_count INTEGER NOT NULL DEFAULT 0 CHECK (renew_count BETWEEN 0 AND 15),
   CHECK (amount = reserved + settled + released + expired),
   CHECK ((status = 'OPEN' AND reserved > 0) OR (status != 'OPEN' AND reserved = 0)),
   UNIQUE (id, credit_period_id),
@@ -289,7 +318,7 @@ CREATE TABLE billing_credit_ledger (
   product TEXT NOT NULL,
   owner_kind TEXT NOT NULL,
   owner_id TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('GRANT', 'HOLD', 'SETTLE', 'RELEASE', 'CONSUME', 'EXPIRE', 'REVOKE')),
+  kind TEXT NOT NULL CHECK (kind IN ('GRANT', 'HOLD', 'SETTLE', 'RELEASE', 'CONSUME', 'EXPIRE', 'REVOKE', 'ADJUST_REFUND')),
   delta_granted INTEGER NOT NULL DEFAULT 0,
   delta_available INTEGER NOT NULL DEFAULT 0,
   delta_reserved INTEGER NOT NULL DEFAULT 0,
@@ -303,6 +332,12 @@ CREATE TABLE billing_credit_ledger (
   occurred_at INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
   CHECK (delta_granted = delta_available + delta_reserved + delta_consumed + delta_expired),
+  CHECK (kind <> 'ADJUST_REFUND' OR (
+    delta_available > 0 AND delta_reserved = 0 AND delta_expired = 0 AND (
+      (delta_granted = 0 AND delta_consumed = -delta_available)
+      OR (delta_granted = delta_available AND delta_consumed = 0)
+    )
+  )),
   CHECK (kind NOT IN ('HOLD', 'SETTLE', 'RELEASE', 'CONSUME')
     OR (actor_user_id IS NOT NULL AND reference_id IS NOT NULL)),
   FOREIGN KEY (credit_period_id, product, owner_kind, owner_id)

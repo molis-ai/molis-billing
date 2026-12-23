@@ -9,7 +9,7 @@ use crate::{
     core::calendar::{self, Interval},
     core::http::{ApiError, ApiReply, ApiResult, generated_id as new_id, valid_id},
     core::idempotency::{self, Audit, RECEIPT_TTL_MS, Receipt, ReceiptKey, Success},
-    core::identity::{OwnerKind, VerifiedUser},
+    core::identity::{Owner, OwnerKind, VerifiedUser},
     core::logging::RequestEvents,
     core::pagination::Page,
     core::storage::{self, CommitFailure, db_result, integer, prepare},
@@ -252,7 +252,11 @@ impl<'a> Orders<'a> {
                     product: write.key.product,
                     owner: write.key.owner,
                     request_id,
-                    details: &json!({"planId": order.plan_id, "planVersion": order.plan_version}),
+                    details: &json!({
+                        "planId": order.plan_id, "planVersion": order.plan_version,
+                        "aiRevenueMinor": order.ai_revenue_minor,
+                        "periodRevenueMinor": order.revenue_basis().period_revenue_minor()?,
+                    }),
                     created_at: now,
                 }
                 .prepare(self.db)?,
@@ -369,6 +373,26 @@ pub(super) struct UserWrite<'a> {
 }
 
 impl<'a> UserWrite<'a> {
+    pub(super) fn for_admin(
+        admin_owner: &'a Owner,
+        actor_user_id: &'a str,
+        operation: &'a str,
+        key: &'a str,
+        target: &str,
+        parameters: &Value,
+    ) -> Self {
+        let key = ReceiptKey {
+            calling_service: "billing-admin",
+            actor_user_id,
+            operation,
+            product: "WORK",
+            owner: admin_owner,
+            key,
+        };
+        let hash = key.request_hash(target, parameters);
+        Self { key, hash }
+    }
+
     pub(super) fn new(
         subject: Subject<'a>,
         user: &'a VerifiedUser,

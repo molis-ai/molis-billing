@@ -9,9 +9,10 @@ use crate::{
     core::{
         http::{ApiError, ApiReply, ApiResult, generated_id as new_id, valid_id},
         idempotency::{self, Audit, ReceiptKey},
-        identity::VerifiedUser,
+        identity::{Owner, OwnerKind, VerifiedUser},
         logging::{self, RequestEvents},
         storage::{self, CommitFailure, prepare},
+        units::Amount,
     },
     credit::{CreditScope, FirstMonthGrant, prepare_paid_first_month},
 };
@@ -23,6 +24,8 @@ use super::super::{
 #[cfg(feature = "mock-payment")]
 use super::mock;
 use super::records::{PaymentEvent, StoredEvent};
+
+const ADMIN_REFUND_OPERATION: &str = "billing.admin.order.refund";
 
 pub(super) type Verification<'a> = Pin<Box<dyn Future<Output = ApiResult<Event>> + 'a>>;
 
@@ -63,7 +66,7 @@ pub(super) struct Event {
     pub(super) kind: Kind,
     pub(super) payment_id: String,
     pub(super) order_id: String,
-    pub(super) amount_minor: i64,
+    pub(super) amount_minor: Amount,
     pub(super) currency: String,
 }
 
@@ -74,6 +77,7 @@ pub(super) trait PaymentProvider {
     fn identifiers(&self, id: &str, kind: Kind) -> (String, String);
     fn verify<'a>(&self, request: &'a mut Request, env: &'a Env) -> Verification<'a>;
     fn accepts(&self, event: &Event) -> bool;
+    fn fee_minor(&self, kind: Kind, amount: Amount) -> ApiResult<Amount>;
 }
 
 fn active_adapter(_env: &Env) -> Option<&'static dyn PaymentProvider> {
@@ -144,6 +148,7 @@ async fn receive_webhook(
                 payment_id: &event.payment_id,
                 write: None,
                 webhook: Some(&event),
+                unscoped_order: false,
             },
             events,
         )
@@ -162,6 +167,7 @@ struct PaymentInput<'a> {
     payment_id: &'a str,
     write: Option<&'a UserWrite<'a>>,
     webhook: Option<&'a Event>,
+    unscoped_order: bool,
 }
 
 impl PaymentInput<'_> {
@@ -191,6 +197,46 @@ impl PaymentInput<'_> {
 }
 
 impl Orders<'_> {
+    /// Platform administrator refunds reuse the whole-order future refund path and event replay.
+    pub(crate) async fn admin_refund(
+        self,
+        order_id: &str,
+        actor_user_id: &str,
+        key: &str,
+        env: &Env,
+        events: RequestEvents<'_>,
+    ) -> ApiResult<ApiReply> {
+        let adapter = active_adapter(env).ok_or(ApiError::BILLING_UNAVAILABLE)?;
+        let admin_owner = Owner {
+            kind: OwnerKind::User,
+            id: actor_user_id.to_owned(),
+        };
+        let write = UserWrite::for_admin(
+            &admin_owner,
+            actor_user_id,
+            ADMIN_REFUND_OPERATION,
+            key,
+            order_id,
+            &json!({}),
+        );
+        let (event_id, payment_id) = adapter.identifiers(order_id, Kind::Refund);
+        self.apply_event(
+            PaymentInput {
+                adapter,
+                order_id,
+                kind: Kind::Refund,
+                event_id: &event_id,
+                payment_id: &payment_id,
+                write: Some(&write),
+                webhook: None,
+                unscoped_order: true,
+            },
+            events,
+        )
+        .await
+        .map(|(reply, _)| reply)
+    }
+
     pub(in crate::orders) async fn confirm(
         self,
         user: &VerifiedUser,
@@ -222,6 +268,7 @@ impl Orders<'_> {
                 payment_id: &payment_id,
                 write: Some(&write),
                 webhook: None,
+                unscoped_order: false,
             },
             events,
         )
@@ -235,11 +282,16 @@ impl Orders<'_> {
         events: RequestEvents<'_>,
     ) -> ApiResult<(ApiReply, bool)> {
         let request_id = events.id;
+        let unscoped_order = input.unscoped_order;
         let PaymentInput { adapter, write, .. } = input;
-        let subject = write.map(|write| Subject {
-            product: write.key.product,
-            owner: write.key.owner,
-        });
+        let subject = if unscoped_order {
+            None
+        } else {
+            write.map(|write| Subject {
+                product: write.key.product,
+                owner: write.key.owner,
+            })
+        };
         let mut now = self.now;
         for _ in 0..MAX_ATTEMPTS {
             let timeline_read = match (input.kind, subject) {
@@ -388,6 +440,12 @@ impl Orders<'_> {
             };
 
             // The audit must precede any credit ledger row that references it.
+            let fee = if replayed {
+                Amount::ZERO
+            } else {
+                adapter.fee_minor(event.kind, event.amount_minor)?
+            };
+            let period_revenue = order.revenue_basis().period_revenue_minor()?;
             batch.insert(
                 0,
                 Audit {
@@ -396,18 +454,20 @@ impl Orders<'_> {
                     actor_user_id: (!scope.actor_user_id.is_empty()).then_some(scope.actor_user_id),
                     operation: scope.operation,
                     target_id: &order.id,
-                    product: scope.product,
-                    owner: scope.owner,
+                    product: &product,
+                    owner: &owner,
                     request_id,
                     details: &json!({"provider": record.provider, "paymentId": event.payment_id,
                         "eventId": event.event_id, "amountMinor": event.amount_minor,
+                        "feeMinor": fee, "aiRevenueMinor": order.ai_revenue_minor,
+                        "periodRevenueMinor": period_revenue,
                         "currency": event.currency, "replay": replayed}),
                     created_at: now,
                 }
                 .prepare(self.db)?,
             );
             if !record_exists {
-                batch.push(record.insert(self.db, &reply, &audit_id, now)?);
+                batch.push(record.insert(self.db, &reply, &audit_id, fee, now)?);
             }
             let committed = match write {
                 Some(write) => write.commit(self.db, batch, &audit_id, &reply, now).await,

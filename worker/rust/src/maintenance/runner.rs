@@ -13,6 +13,8 @@ use crate::{
     orders::Orders,
 };
 
+use super::rollup;
+
 pub(crate) const CLEANUP_BATCH: u32 = 32;
 pub(crate) const BUDGET_MS: i64 = 8_000;
 
@@ -80,12 +82,14 @@ impl<'a> MaintenanceLog<'a> {
         expire: Step,
         sync: Step,
         purge: Step,
+        rollup: Step,
     ) {
         let duration = (storage::now() - started).max(0);
         let failed = !database_available
             || expire.has_failure()
             || sync.has_failure()
-            || purge.has_failure();
+            || purge.has_failure()
+            || rollup.has_failure();
         logging::event(
             "billing.maintenance",
             self.events.env,
@@ -97,6 +101,7 @@ impl<'a> MaintenanceLog<'a> {
                 ("expire", json!(expire)),
                 ("sync", json!(sync)),
                 ("purge", json!(purge)),
+                ("rollup", json!(rollup)),
             ],
             failed,
         );
@@ -109,7 +114,14 @@ pub(crate) async fn run(env: &Env) {
     let log = MaintenanceLog::new(env, &id);
     let Ok(db) = env.d1("DB") else {
         log.failure("maintenance", &ApiError::BILLING_UNAVAILABLE);
-        log.finish(started, false, Step::Skipped, Step::Skipped, Step::Skipped);
+        log.finish(
+            started,
+            false,
+            Step::Skipped,
+            Step::Skipped,
+            Step::Skipped,
+            Step::Skipped,
+        );
         return;
     };
     run_at(&db, started, &log).await;
@@ -133,6 +145,7 @@ pub(crate) async fn run_at(db: &D1Database, now: i64, log: &MaintenanceLog<'_>) 
     )
     .await;
     let expire = log.step("orders.expire", expire);
+    let sync_ready = sync.is_ok();
     let sync = log.step("credits.sync", sync);
     let purge = log.step(
         "receipts.purge",
@@ -141,5 +154,19 @@ pub(crate) async fn run_at(db: &D1Database, now: i64, log: &MaintenanceLog<'_>) 
             failed: 0,
         }),
     );
-    log.finish(started, true, expire, sync, purge);
+    let rollup = if sync_ready {
+        match rollup::run(db, now, deadline).await {
+            Ok(progress) => Step::Complete {
+                processed: progress.processed,
+                failed: 0,
+            },
+            Err(error) => {
+                log.failure("credits.rollup", &error);
+                Step::Failed { code: error.code }
+            }
+        }
+    } else {
+        Step::Skipped
+    };
+    log.finish(started, true, expire, sync, purge, rollup);
 }

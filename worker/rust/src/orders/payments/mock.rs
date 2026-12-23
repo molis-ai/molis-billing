@@ -2,11 +2,24 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use worker::{Env, Request};
 
-use crate::core::http::{ApiError, ApiResult, read_body};
+use crate::core::{
+    http::{ApiError, ApiResult, read_body},
+    units::Amount,
+};
 
 use super::processor::{Event, Kind, PaymentProvider, Verification};
 
 const NAME: &str = "mock";
+
+/// Simulated provider fee: 0.6% of the payment amount, rounded half up to fen.
+fn payment_fee(amount: Amount) -> ApiResult<Amount> {
+    let scaled = amount
+        .wide()
+        .checked_mul(6)
+        .and_then(|value| value.checked_add(500))
+        .ok_or(ApiError::BILLING_UNAVAILABLE)?;
+    Amount::checked(scaled / 1_000)
+}
 
 fn verify_signature(secret: &str, body: &[u8], header: &str) -> bool {
     if header.len() != 64 {
@@ -58,6 +71,13 @@ impl PaymentProvider for Adapter {
     fn accepts(&self, event: &Event) -> bool {
         event.payment_id == payment_id(&event.order_id)
     }
+
+    fn fee_minor(&self, kind: Kind, amount: Amount) -> ApiResult<Amount> {
+        match kind {
+            Kind::Payment => payment_fee(amount),
+            Kind::Refund => Ok(Amount::ZERO),
+        }
+    }
 }
 
 async fn verify_request(request: &mut Request, env: &Env) -> ApiResult<Event> {
@@ -82,4 +102,42 @@ async fn verify_request(request: &mut Request, env: &Env) -> ApiResult<Event> {
 
 fn payment_id(order_id: &str) -> String {
     format!("mock.{order_id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simulated_fee_rounds_half_up_to_fen() {
+        for (amount, fee) in [
+            (0, 0),
+            (1, 0),
+            (83, 0),
+            (84, 1),
+            (249, 1),
+            (250, 2),
+            (749, 4),
+            (750, 5),
+            (1_000, 6),
+            (1_250, 8),
+            (1_900, 11),
+            (6_900, 41),
+            (19_900, 119),
+            (49_900, 299),
+            (12_500, 75),
+            (i64::MAX, (i128::from(i64::MAX) * 6 + 500) / 1_000),
+        ] {
+            let amount = Amount::checked(i128::from(amount)).expect("valid amount");
+            assert_eq!(
+                payment_fee(amount)
+                    .expect("valid fee")
+                    .wide()
+                    .to_string()
+                    .parse::<i128>()
+                    .expect("numeric fee"),
+                i128::from(fee)
+            );
+        }
+    }
 }

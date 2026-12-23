@@ -9,6 +9,7 @@ use crate::{
         identity::{Owner, OwnerKind},
         logging::RequestEvents,
         storage::{self, CommitFailure, integer, prepare},
+        units::Amount,
     },
     maintenance::{BatchResult, CLEANUP_BATCH, MaintenanceLog},
 };
@@ -118,8 +119,8 @@ pub(super) async fn release_due_holds(
                 continue;
             }
             let amount = updated.reserved;
-            updated.reserved = 0;
-            updated.released += amount;
+            updated.reserved = Amount::ZERO;
+            updated.released = updated.released.apply(amount.wide())?;
             updated.status = "EXPIRED";
             let detail = json!({"reason": "HOLD_TIMEOUT", "amount": amount});
             let audit = Audit {
@@ -135,8 +136,8 @@ pub(super) async fn release_due_holds(
                 created_at: now,
             };
             let delta = Delta {
-                available: amount,
-                reserved: -amount,
+                available: amount.wide(),
+                reserved: -amount.wide(),
                 ..Delta::default()
             };
             let mut batch = hold.update(db, &updated, now)?.to_vec();

@@ -7,7 +7,8 @@ use crate::core::{
     http::{ApiError, ApiResult, generated_id as new_id},
     idempotency::Audit,
     logging::RequestEvents,
-    storage::{self, CommitFailure, guard, integer, prepare},
+    storage::{self, CommitFailure, decimal, guard, integer, prepare},
+    units::Amount,
 };
 
 use super::{
@@ -19,7 +20,7 @@ pub(crate) struct FirstMonthGrant<'a> {
     pub(crate) order_id: &'a str,
     pub(crate) anchor: &'a Anchor,
     pub(crate) period: &'a Period,
-    pub(crate) monthly_credits: i64,
+    pub(crate) monthly_credits: Amount,
     pub(crate) paid_at: i64,
     pub(crate) request_id: &'a str,
 }
@@ -33,7 +34,7 @@ struct PaidPeriod {
     ends_at: i64,
     anchor_at: i64,
     billing_time_zone: String,
-    monthly_credits: i64,
+    monthly_credits: Amount,
     issued: u32,
 }
 
@@ -43,7 +44,7 @@ struct Grant<'a> {
     last: bool,
     starts_at: i64,
     expires_at: i64,
-    amount: i64,
+    amount: Amount,
 }
 
 /// Append after marking the order PAID and inserting its service period, before committing the
@@ -107,7 +108,7 @@ pub(super) async fn sync_until(
     let paid: Vec<PaidPeriod> = prepare(
         db,
         "SELECT p.order_id, p.month_offset, p.month_count, p.starts_at, p.ends_at,
-                s.anchor_at, s.billing_time_zone, o.monthly_credits,
+                s.anchor_at, s.billing_time_zone, CAST(o.monthly_credits AS TEXT) AS monthly_credits,
                 COALESCE((SELECT SUM(1 << c.month_index) FROM billing_credit_period c
                           WHERE c.order_id=p.order_id), 0) AS issued
          FROM billing_order_service_period p
@@ -207,7 +208,7 @@ impl Grant<'_> {
             self.month_index.into(),
             integer(self.starts_at)?,
             integer(self.expires_at)?,
-            integer(self.amount)?,
+            decimal(self.amount),
             self.order_id.into(),
             self.month_index.into(),
         ]);
@@ -220,8 +221,8 @@ impl Grant<'_> {
         row.extend([
             integer(self.starts_at)?,
             integer(self.expires_at)?,
-            integer(self.amount)?,
-            integer(self.amount)?,
+            decimal(self.amount),
+            decimal(self.amount),
             integer(now)?,
             integer(now)?,
         ]);
@@ -230,19 +231,19 @@ impl Grant<'_> {
                   "EXISTS (SELECT 1 FROM billing_order_service_period p JOIN billing_order o ON o.id=p.order_id
                    WHERE p.product=? AND p.owner_kind=? AND p.owner_id=? AND p.order_id=?
                      AND p.revoked_at IS NULL AND o.status='PAID' AND ?<p.month_count
-                     AND p.starts_at<=? AND p.ends_at>=? AND o.monthly_credits=?)
+                     AND p.starts_at<=? AND p.ends_at>=? AND o.monthly_credits=CAST(? AS INTEGER))
                    AND NOT EXISTS (SELECT 1 FROM billing_credit_period WHERE order_id=? AND month_index=?)",
                   &paid)?,
             prepare(db,
                  "INSERT INTO billing_credit_period
                   (id, order_id, month_index, product, owner_kind, owner_id, starts_at, expires_at,
                    status, granted, available, reserved, consumed, expired, granted_at, updated_at)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, 0, 0, 0, ?, ?)",
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', CAST(? AS INTEGER), CAST(? AS INTEGER), 0, 0, 0, ?, ?)",
                  &row)?,
             audit.prepare(db)?,
             LedgerEntry {
                 id: &new_id(), period_id: &id, hold_id: None, kind: "GRANT",
-                delta: Delta { granted: self.amount, available: self.amount, ..Delta::default() },
+                delta: Delta { granted: self.amount.wide(), available: self.amount.wide(), ..Delta::default() },
                 reference: Some(self.order_id), actor: None, occurred_at: self.starts_at,
             }.prepare(db, &audit)?,
         ];
@@ -333,7 +334,7 @@ async fn archive_due(
             if storage::now() >= deadline {
                 return Ok(());
             }
-            let amount = row.available + row.reserved;
+            let amount = row.available.apply(row.reserved.wide())?;
             let batch = archive_batch(db, scope, &row, now, events.id)
                 .inspect_err(|error| events.credit("expire", amount, Some(error)))?;
             match storage::commit(db, batch).await {
@@ -345,7 +346,8 @@ async fn archive_due(
                     cleanup::release_due_holds(db, scope, now, events, deadline).await?;
                     let updated: Option<CreditPeriod> = prepare(
                         db,
-                        "SELECT id, starts_at, expires_at, granted, available, reserved, consumed, version, status
+                        "SELECT id, starts_at, expires_at, CAST(granted AS TEXT) AS granted, CAST(available AS TEXT) AS available,
+                         CAST(reserved AS TEXT) AS reserved, CAST(consumed AS TEXT) AS consumed, CAST(expired AS TEXT) AS expired, version, status
                          FROM billing_credit_period WHERE id=? AND status='ACTIVE'",
                         &[row.id.as_str().into()],
                     )?
@@ -378,7 +380,7 @@ fn archive_batch(
     request_id: &str,
 ) -> ApiResult<Vec<D1PreparedStatement>> {
     let audit_id = new_id();
-    let expired = row.available + row.reserved;
+    let expired = row.available.apply(row.reserved.wide())?;
     let detail = json!({"amount": expired});
     let audit = Audit {
         id: &audit_id,
@@ -416,10 +418,11 @@ fn archive_batch(
             db,
             &format!(
                 "UPDATE billing_credit_period
-              SET expired=expired+available+reserved, available=0, reserved=0,
+              SET expired=CAST(? AS INTEGER), available=0, reserved=0,
                   status='EXPIRED', updated_at=?, version=version+1 WHERE {condition}"
             ),
             &[
+                decimal(row.expired.apply(expired.wide())?),
                 integer(now)?,
                 version[0].clone(),
                 version[1].clone(),
@@ -433,9 +436,9 @@ fn archive_batch(
             hold_id: None,
             kind: "EXPIRE",
             delta: Delta {
-                available: -row.available,
-                reserved: -row.reserved,
-                expired,
+                available: -row.available.wide(),
+                reserved: -row.reserved.wide(),
+                expired: expired.wide(),
                 ..Delta::default()
             },
             reference: None,
