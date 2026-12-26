@@ -69,6 +69,12 @@ struct LedgerItem {
     kind: String,
     credit_period_id: String,
     hold_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "read_usage",
+        skip_serializing_if = "Option::is_none"
+    )]
+    usage: Option<Value>,
     delta_granted: Signed,
     delta_available: Signed,
     delta_reserved: Signed,
@@ -82,6 +88,16 @@ struct LedgerItem {
     created_at: i64,
 }
 
+fn read_usage<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    Option::<String>::deserialize(deserializer)?
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(serde::de::Error::custom)
+}
+
 async fn ledger(
     db: &D1Database,
     scope: &CreditScope<'_>,
@@ -89,7 +105,7 @@ async fn ledger(
     page: Page,
 ) -> ApiResult<Value> {
     let mut sql = String::from(
-        "SELECT id, kind, credit_period_id, hold_id, CAST(delta_granted AS TEXT) AS delta_granted,
+        "SELECT id, kind, product, owner_kind, owner_id, credit_period_id, hold_id, CAST(delta_granted AS TEXT) AS delta_granted,
                 CAST(delta_available AS TEXT) AS delta_available,
                 CAST(delta_reserved AS TEXT) AS delta_reserved,
                 CAST(delta_consumed AS TEXT) AS delta_consumed,
@@ -108,6 +124,7 @@ async fn ledger(
     }
     sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?");
     values.push((page.limit + 1).into());
+    let sql = include_str!("ledger.sql").replace("/* page */", &sql);
     let mut items: Vec<LedgerItem> = prepare(db, &sql, &values)?
         .all()
         .await

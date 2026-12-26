@@ -1219,3 +1219,35 @@ test('CAP_TO_HOLD rejects malformed and inconsistent requests without writing', 
   assert.equal(accepted.hold.status, 'CLOSED')
   assert.equal(accepted.hold.settled, '50000000')
 })
+
+test('ledger includes complete task totals even with one event per page and keeps procurement private', async (t) => {
+  const { buy, call } = await setup(t)
+  await buy()
+  const path = '/api/v1/credits/ledger?ownerKind=USER&ownerId=ai-user&limit=1'
+  for (const [i, taskId] of ['other', 'same', 'same'].entries()) {
+    const at = baseTime + 100 * (i + 1)
+    const id = 'job-' + i
+    const { hold } = await call(credits + '/holds', 201, {
+      at, key: 'hold-' + id, body: { ...usage(id, at), amount: '200000000' },
+    })
+    const pending = await call(path, 200, { at, method: 'GET' })
+    assert.equal(pending.items[0].usage.reserved, '200000000')
+    await call(credits + '/holds/' + hold.id + '/settle', 200, {
+      at: at + 1, key: 'close-' + id,
+      body: capBody(id, at + 1, '141680000', procurement('attempt-' + i, at + 1, { taskId })),
+    })
+  }
+  const page = await call(path, 200, { method: 'GET', at: baseTime + 500 })
+  assert.ok(page.nextCursor)
+  assert.equal(page.items.length, 1)
+  const callUsage = page.items[0].usage
+  assert.equal(callUsage.purpose, 'general.chat')
+  assert.equal(callUsage.input, '100000')
+  assert.equal(callUsage.output, '10000')
+  assert.equal(callUsage.taskId, 'same')
+  assert.deepEqual(callUsage.totals, {
+    amount: '400000000', settled: '283360000', released: '116640000',
+    expired: '0', reserved: '0', count: 2, startedAt: baseTime + 200,
+  })
+  assert.doesNotMatch(JSON.stringify(page), /costMicro|upstream|pricingVersion|faultReason/i)
+})
