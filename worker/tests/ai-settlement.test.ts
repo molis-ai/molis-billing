@@ -1219,3 +1219,100 @@ test('CAP_TO_HOLD rejects malformed and inconsistent requests without writing', 
   assert.equal(accepted.hold.status, 'CLOSED')
   assert.equal(accepted.hold.settled, '50000000')
 })
+
+test('ledger includes complete task totals even with one event per page and keeps procurement private', async (t) => {
+  const { buy, call } = await setup(t)
+  await buy()
+  const path = '/api/v1/credits/ledger?ownerKind=USER&ownerId=ai-user&limit=1'
+  for (const [i, taskId] of ['other', 'same', 'same'].entries()) {
+    const at = baseTime + 100 * (i + 1)
+    const id = 'job-' + i
+    const { hold } = await call(credits + '/holds', 201, {
+      at,
+      key: 'hold-' + id,
+      body: { ...usage(id, at), amount: '200000000' },
+    })
+    const pending = await call(path, 200, { at, method: 'GET' })
+    assert.equal(pending.items[0].usage.reserved, '200000000')
+    await call(credits + '/holds/' + hold.id + '/settle', 200, {
+      at: at + 1,
+      key: 'close-' + id,
+      body: capBody(id, at + 1, '141680000', procurement('attempt-' + i, at + 1, { taskId })),
+    })
+  }
+  const page = await call(path, 200, { method: 'GET', at: baseTime + 500 })
+  assert.ok(page.nextCursor)
+  assert.equal(page.items.length, 1)
+  const callUsage = page.items[0].usage
+  assert.equal(callUsage.purpose, 'general.chat')
+  assert.equal(callUsage.input, '100000')
+  assert.equal(callUsage.output, '10000')
+  assert.equal(callUsage.taskId, 'same')
+  assert.deepEqual(callUsage.totals, {
+    amount: '400000000',
+    settled: '283360000',
+    released: '116640000',
+    expired: '0',
+    reserved: '0',
+    count: 2,
+    startedAt: baseTime + 200,
+  })
+  assert.doesNotMatch(JSON.stringify(page), /costMicro|upstream|pricingVersion|faultReason/i)
+})
+
+test('ledger preserves the parent task while the title call is pending and after release', async (t) => {
+  const { buy, call } = await setup(t)
+  await buy()
+  const path = '/api/v1/credits/ledger?ownerKind=USER&ownerId=ai-user'
+  const open = async (id: string, at: number, task: object, status = 201) =>
+    call(credits + '/holds', status, {
+      at,
+      key: 'hold-' + id,
+      body: { ...usage(id, at), callingService: 'molis-work', amount: '200000000', task },
+    })
+  const task = { taskId: 'read-1', taskType: 'DOCUMENT', callType: 'TITLE' }
+  const title = await open('title', baseTime, task)
+  const detail = '整理读书会活动方案'
+  const main = await open('primary', baseTime + 1, {
+    ...task,
+    callType: 'DOCUMENT',
+    taskDetail: detail,
+  })
+  const data = await call(path + '&limit=1', 200, { method: 'GET', at: baseTime + 2 })
+  assert.equal(data.items[0].usage.totals.reserved, '400000000')
+  await call(credits + '/holds/' + main.hold.id + '/settle', 200, {
+    at: baseTime + 3,
+    key: 'settle-document',
+    body: {
+      ...capBody(
+        'primary',
+        baseTime + 3,
+        '141680000',
+        procurement('a-doc', baseTime + 3, { taskId: task.taskId }),
+      ),
+      callingService: 'molis-work',
+    },
+  })
+  await call(credits + '/holds/' + title.hold.id + '/release', 200, {
+    at: baseTime + 4,
+    key: 'release-title',
+    body: { ...usage('title', baseTime + 4), callingService: 'molis-work' },
+  })
+  const { items } = await call(path + '&limit=1', 200, { method: 'GET', at: baseTime + 5 })
+  const info = items[0].usage
+  assert.equal(info.taskType, 'DOCUMENT')
+  assert.equal(info.callType, 'TITLE')
+  assert.equal(info.taskDetail, detail)
+  assert.equal(info.taskId, task.taskId)
+  assert.equal(info.totals.count, 2)
+  assert.equal(info.totals.settled, '141680000')
+  assert.equal(info.totals.released, '258320000')
+  assert.equal(info.totals.reserved, '0')
+  await open('conflict', baseTime + 5, { ...task, taskType: 'CHAT', taskDetail: '不同的标题' })
+  const mixed = await call(path + '&limit=1', 200, { method: 'GET', at: baseTime + 6 })
+  assert.equal(mixed.items[0].usage.taskType, 'OTHER')
+  assert.equal(mixed.items[0].usage.taskDetail, null)
+  await open('bad-kind', baseTime + 6, { ...task, taskType: 'unknown' }, 400)
+  await open('bad-title', baseTime + 7, { ...task, taskDetail: '长'.repeat(81) }, 400)
+  await open('bad-data', baseTime + 8, { ...task, prompt: 'not a title' }, 400)
+})

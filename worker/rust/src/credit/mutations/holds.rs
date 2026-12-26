@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use wasm_bindgen::JsValue;
 use worker::{D1Database, D1PreparedStatement};
 
 use crate::core::{
@@ -241,6 +242,14 @@ impl Write<'_> {
             integer(expires_at)?,
             integer(self.now)?,
         ]);
+        let task = input.task.as_ref();
+        let optional = |text: Option<&str>| text.map_or(JsValue::NULL, JsValue::from_str);
+        values.extend([
+            optional(task.and_then(|t| t.task_id.as_deref())),
+            optional(task.map(|t| t.task_type.as_str())),
+            optional(task.map(|t| t.call_type.as_str())),
+            optional(task.and_then(|t| t.task_detail.as_deref())),
+        ]);
         let delta = Delta {
             available: -input.amount.wide(),
             reserved: input.amount.wide(),
@@ -249,8 +258,9 @@ impl Write<'_> {
         let mut statements = update_period(self.db, &period, &delta, self.now)?.to_vec();
         statements.push(prepare(self.db, "INSERT INTO billing_credit_hold
             (id, credit_period_id, product, owner_kind, owner_id, reference_id, actor_user_id, calling_service,
-             request_id, status, amount, reserved, settled, released, expired, occurred_at, created_at, expires_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', CAST(? AS INTEGER), CAST(? AS INTEGER), 0, 0, 0, ?, ?, ?, ?)", &values)?);
+             request_id, status, amount, reserved, settled, released, expired, occurred_at, created_at, expires_at, updated_at,
+             billing_task_id, task_type, call_type, task_detail)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', CAST(? AS INTEGER), CAST(? AS INTEGER), 0, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?)", &values)?);
         Ok(Mutation {
             statements,
             period_id: Some(period.id),

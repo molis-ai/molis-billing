@@ -4,7 +4,9 @@ use worker::{D1Database, Env, Method, Request, Response, Result};
 
 use crate::core::{
     http::{ApiError, ApiReply, ApiResult, json_response, read_json, request_id, valid_id},
-    identity::{OwnerKind, UserAccess, UserContext, authorize_user, user_session_scope},
+    identity::{
+        OwnerKind, SessionScope, UserAccess, UserContext, authorize_user, user_session_scope,
+    },
     logging::{self, RequestEvents},
     storage,
 };
@@ -401,6 +403,33 @@ fn validate_method(request: &Request) -> ApiResult<()> {
     }
 }
 
+// Internal Work binding only. A public product bearer or a console request alone
+// cannot opt into this flow. Auth still verifies the token, owner and capability.
+fn work_session(
+    route: &Route<'_>,
+    subject: &UserContext,
+    scope: SessionScope,
+    actor: Option<&str>,
+) -> ApiResult<SessionScope> {
+    let Some(id) = actor else { return Ok(scope) };
+    if !matches!(scope, SessionScope::Console)
+        || !valid_id(id)
+        || subject.product != "WORK"
+        || !(matches!(
+            route,
+            Route::Subscription
+                | Route::Catalog
+                | Route::CreditBalance
+                | Route::CreditLedger
+                | Route::ListOrders
+        ) || (matches!(route, Route::CreateOrder) && subject.owner_kind == OwnerKind::User))
+        || (subject.owner_kind == OwnerKind::User && subject.owner_id.as_deref() != Some(id))
+    {
+        return Err(ApiError::FORBIDDEN);
+    }
+    Ok(SessionScope::Product)
+}
+
 async fn handle_user(
     route: &Route<'_>,
     access: UserAccess,
@@ -409,6 +438,11 @@ async fn handle_user(
 ) -> ApiResult<ApiReply> {
     let scope = user_session_scope(&request, context.env, route.accepts_product_session())?;
     let subject = UserContext::from_request(&request, route.paginated())?;
+    let actor = request
+        .headers()
+        .get("X-Molis-Work-Subject")
+        .map_err(|_| ApiError::INVALID_REQUEST)?;
+    let scope = work_session(route, &subject, scope, actor.as_deref())?;
     let is_seat_route = matches!(
         route,
         Route::ListSeats | Route::AssignSeat | Route::RevokeSeat(_)
@@ -427,6 +461,9 @@ async fn handle_user(
         context.now,
     )
     .await?;
+    if actor.is_some_and(|id| id != user.user_id) {
+        return Err(ApiError::FORBIDDEN);
+    }
     let db = context.db()?;
     match route {
         Route::CreditBalance | Route::CreditLedger => {
@@ -477,6 +514,42 @@ async fn validate_user_request(route: &Route<'_>, request: &mut Request) -> ApiR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_only_uses_verified_channel_and_settings_routes() {
+        let mut subject = UserContext {
+            product: "WORK".into(),
+            owner_kind: OwnerKind::User,
+            owner_id: Some("user-1".into()),
+        };
+        let actor = Some("user-1");
+        for route in [
+            Route::CreateOrder,
+            Route::ListOrders,
+            Route::CreditBalance,
+            Route::Subscription,
+            Route::CreditLedger,
+            Route::Catalog,
+        ] {
+            assert!(matches!(
+                work_session(&route, &subject, SessionScope::Console, actor),
+                Ok(SessionScope::Product)
+            ));
+            assert!(matches!(
+                work_session(&route, &subject, SessionScope::Console, None),
+                Ok(SessionScope::Console)
+            ));
+            assert!(work_session(&route, &subject, SessionScope::Product, actor).is_err());
+            assert!(work_session(&route, &subject, SessionScope::Console, Some("other")).is_err());
+        }
+        assert!(work_session(&Route::Refund("o"), &subject, SessionScope::Console, actor).is_err());
+        subject.owner_kind = OwnerKind::Tenant;
+        assert!(work_session(&Route::CreateOrder, &subject, SessionScope::Console, actor).is_err());
+        subject.product = "OTHER".into();
+        assert!(
+            work_session(&Route::Subscription, &subject, SessionScope::Console, actor).is_err()
+        );
+    }
 
     #[test]
     fn probes_keep_their_existing_routes() {

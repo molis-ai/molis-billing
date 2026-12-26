@@ -36,6 +36,40 @@ pub(super) struct HoldRequest {
     pub(super) usage: Usage,
     pub(super) amount: Amount,
     pub(super) expires_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) task: Option<TaskContext>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct TaskContext {
+    pub(super) task_id: Option<String>,
+    pub(super) task_type: String,
+    pub(super) call_type: String,
+    pub(super) task_detail: Option<String>,
+}
+
+impl TaskContext {
+    pub(super) fn validate(&self, usage: &Usage) -> ApiResult<()> {
+        const TYPES: [&str; 9] = [
+            "CHAT", "TASK", "DOCUMENT", "SUMMARY", "TITLE", "MEMORY", "REVIEW", "SYSTEM", "OTHER",
+        ];
+        if usage.calling_service != "molis-work"
+            || !TYPES.contains(&self.task_type.as_str())
+            || !TYPES.contains(&self.call_type.as_str())
+            || self.task_id.as_ref().is_some_and(|id| !valid_id(id))
+            || self.task_detail.as_ref().is_some_and(|title| {
+                usage.owner.kind != OwnerKind::User
+                    || title.is_empty()
+                    || title.trim() != title
+                    || title.chars().count() > 80
+                    || title.chars().any(char::is_control)
+            })
+        {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
