@@ -60,6 +60,9 @@ pub(in crate::credit) async fn handle(
     match route {
         Route::CreateHold => {
             let input: HoldRequest = parse(&body)?;
+            if let Some(task) = &input.task {
+                task.validate(&input.usage)?;
+            }
             input.usage.validate(now)?;
             check_amount(input.amount)?;
             let expires_at = input.expires_at(now)?;

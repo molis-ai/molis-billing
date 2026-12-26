@@ -112,6 +112,12 @@ Billing 每页都向 Auth 复核会话和平台 `AUDIT_READ`。Auth 授权端须
 
 - 可信调用方经 Service Binding + 共享密钥调用 `POST /internal/v1/credits/holds`、`/internal/v1/credits/holds/:id/renew`、`/internal/v1/credits/holds/:id/settle`、`/internal/v1/credits/holds/:id/release`、`/internal/v1/credits/consume`、`/internal/v1/credits/adjust-refund`。Auth BFF 路由表不包含这些路径。每个请求带 `callingService`、`actorUserId`、`product`、`owner: {kind,id}`、`referenceId`、`occurredAt` 和幂等请求头。调用者对其产品操作及金额负责，账务模块复核主体、任务引用和余额。新建预扣和直扣通过 Auth 核对团队当前为 ACTIVE 且操作者仍为活跃成员，再在 D1 提交点校验活跃席位。缺少席位返回 403 `SEAT_REQUIRED`。已有预扣即使在团队停用后也可以结算、续期和释放，依据原预扣的账务主体、调用服务、操作者和任务引用校验。预扣/直扣携带 `amount`，预扣的 `expiresAt` 可选，缺省为服务端当前时间加 180,000ms。内部写入要求 application/json，正文上限 16 KiB。每次通用结算最多 16 段。结算提交 `segments: [{occurredAt, amount}]`，释放定位原 hold 并释放剩余预留。预扣成功为 201，返回 `data: {hold, remainingAvailable, abusePolicy}`；余额不足返回 402 `INSUFFICIENT_CREDITS`，`data.available` 为当前周期可用余额十进制字符串或 `"0"`。结算、释放、续期成功为 200，返回 `data: {hold, settledSegments}`，直扣的 hold 为 null。Hold 的公共字段为 `{id, creditPeriodId, referenceId, status, amount, reserved, settled, released, expired, expiresAt, renewCount}`。settledSegments 记录实际用量落账段，释放与续期时为空。
 
+### 积分任务与单次调用
+
+- `molis-work` 调用 `POST /internal/v1/credits/holds` 时可附带 `task` 对象。必填的 `taskType` 描述整次操作，`callType` 描述本次调用，取值均为 `CHAT`、`TASK`、`DOCUMENT`、`SUMMARY`、`TITLE`、`MEMORY`、`REVIEW`、`SYSTEM` 或 `OTHER`。例如文档处理附带的自动标题使用 `DOCUMENT` 和 `TITLE`。
+- 可选的 `taskId` 为 1 到 128 位 ASCII 字母、数字、点、下划线或短横线。一次操作的多次调用共用同一编号，下一次操作生成新编号。个人预扣可附带 `taskDetail`，限现有任务标题，1 到 80 个 Unicode 码点，去除首尾空白且无控制字符。禁止发送原始消息、提示词或文档内容。团队和无痕操作省略标题。
+- `GET /api/v1/credits/ledger` 的 `usage` 返回上述四个字段，缺失时允许为空。按积分周期、操作人、调用服务与任务编号汇总 `totals`，金额覆盖分页之外的同组预扣。单项 `callType` 与 `purpose` 保留调用含义。旧流水可沿用结算时的任务编号，通用的 `general.chat` 无法证明任务类型。展示字段不参与计价。
+
 ### AI 预扣续期、单次封顶结案与防刷
 
 - 所有申请时间、结算发生时间及采购发生时间允许最多 5,000ms 的未来时钟偏差（`occurredAt` 上界为服务端时间加 5,000ms）；该容差不放宽冻结过期判定、周期归属或退款生效边界。
