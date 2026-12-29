@@ -265,8 +265,33 @@ test('private seats enforce plan capacity, visibility, reconciliation, and publi
     ['member-a'],
   )
 
+  const checkUrl = origin + '/internal/v1/work/seat' + team + '&product=WORK'
+  const headers = {
+    Authorization: 'Bearer member-b',
+    'X-Molis-Internal-Secret': token,
+    'X-Molis-Work-Subject': 'member-b',
+    'X-Molis-Seat-Subject': 'member-a',
+  }
+  const check = () => caller.fetch(checkUrl, { headers })
+  assert.equal((await runtime.dispatchFetch(checkUrl, { headers })).status, 404)
+  assert.equal(
+    (await caller.fetch(checkUrl, { headers: { ...headers, 'X-Molis-Work-Subject': 'owner' } }))
+      .status,
+    403,
+  )
+  const checked = await check()
+  assert.equal(checked.status, 200)
+  assert.deepEqual((await checked.json()).data, {
+    product: 'WORK',
+    ownerKind: 'TENANT',
+    ownerId: tenant,
+    userId: 'member-a',
+    seatId: memberView.items[0].seatId,
+  })
+
   const revoked = await call('/seats/member-a/revoke', 200, { body: {}, idempotency: 'revoke-a' })
   assert.equal(revoked.revokedReason, 'MANUAL')
+  assert.equal((await (await check()).json()).data.seatId, null)
   assert.deepEqual(
     await call('/seats/member-a/revoke', 200, { body: {}, idempotency: 'revoke-a' }),
     revoked,
