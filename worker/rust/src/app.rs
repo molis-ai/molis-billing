@@ -46,6 +46,7 @@ pub(crate) enum Route<'a> {
     CreditLedger,
     Entitlement,
     ListSeats,
+    WorkSeat,
     AssignSeat,
     RevokeSeat(&'a str),
     PlatformAudit,
@@ -72,7 +73,7 @@ pub(crate) enum Route<'a> {
 impl Route<'_> {
     fn user_access(&self) -> Option<UserAccess> {
         match self {
-            Self::Entitlement => Some(UserAccess::Entitlement),
+            Self::Entitlement | Self::WorkSeat => Some(UserAccess::Entitlement),
             Self::Catalog => Some(UserAccess::Policy(Capability::CatalogRead)),
             Self::Subscription => Some(UserAccess::Policy(Capability::SubscriptionRead)),
             Self::CreditBalance => Some(UserAccess::Policy(Capability::CreditBalanceRead)),
@@ -135,6 +136,7 @@ impl Route<'_> {
             Self::CreditBalance => "/api/v1/credits/balance",
             Self::CreditLedger => "/api/v1/credits/ledger",
             Self::Entitlement => "/api/v1/entitlements/check",
+            Self::WorkSeat => "/internal/v1/work/seat",
             Self::ListSeats | Self::AssignSeat => "/api/v1/seats",
             Self::RevokeSeat(_) => "/api/v1/seats/{id}/revoke",
             Self::PlatformAudit => "/internal/v1/audit-events",
@@ -186,6 +188,7 @@ fn route(method: Method, path: &str) -> Route<'_> {
         (Method::Get, ["", "api", "v1", "credits", "balance"]) => Route::CreditBalance,
         (Method::Get, ["", "api", "v1", "credits", "ledger"]) => Route::CreditLedger,
         (Method::Post, ["", "api", "v1", "entitlements", "check"]) => Route::Entitlement,
+        (Method::Get, ["", "internal", "v1", "work", "seat"]) => Route::WorkSeat,
         (Method::Get, ["", "api", "v1", "seats"]) => Route::ListSeats,
         (Method::Post, ["", "api", "v1", "seats"]) => Route::AssignSeat,
         (Method::Post, ["", "api", "v1", "seats", id, "revoke"]) if valid_id(id) => {
@@ -411,6 +414,11 @@ fn work_session(
     scope: SessionScope,
     actor: Option<&str>,
 ) -> ApiResult<SessionScope> {
+    if matches!(route, Route::WorkSeat)
+        && (actor.is_none() || subject.owner_kind != OwnerKind::Tenant)
+    {
+        return Err(ApiError::FORBIDDEN);
+    }
     let Some(id) = actor else { return Ok(scope) };
     if !matches!(scope, SessionScope::Console)
         || !valid_id(id)
@@ -418,6 +426,7 @@ fn work_session(
         || !(matches!(
             route,
             Route::Subscription
+                | Route::WorkSeat
                 | Route::Catalog
                 | Route::CreditBalance
                 | Route::CreditLedger
@@ -469,7 +478,7 @@ async fn handle_user(
         Route::CreditBalance | Route::CreditLedger => {
             credit::handle_user(route, &request, &db, &user, context).await
         }
-        Route::ListSeats | Route::AssignSeat | Route::RevokeSeat(_) => {
+        Route::WorkSeat | Route::ListSeats | Route::AssignSeat | Route::RevokeSeat(_) => {
             seats::handle(route, request, &db, &user, context).await
         }
         Route::Catalog => {

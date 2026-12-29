@@ -46,6 +46,15 @@ pub(crate) async fn handle(
         context,
     };
     match route {
+        Route::WorkSeat => {
+            let target = request
+                .headers()
+                .get("X-Molis-Seat-Subject")
+                .map_err(|_| ApiError::INVALID_REQUEST)?
+                .filter(|id| valid_id(id))
+                .ok_or(ApiError::INVALID_REQUEST)?;
+            service.work_assignment(&target).await
+        }
         Route::ListSeats => service.summary().await,
         Route::AssignSeat => {
             let input: Assignment = read_json(&mut request)
@@ -69,6 +78,18 @@ struct Seats<'a> {
 }
 
 impl Seats<'_> {
+    // This projection is for the authenticated Work binding only. A normal
+    // seat read retains the policy's self-only filter and never reaches it.
+    async fn work_assignment(&self, target: &str) -> ApiResult<ApiReply> {
+        let (seats, capacity) = self.read_snapshot(self.context.now).await?;
+        let (seats, _) = self.current_snapshot(seats, capacity, None).await?;
+        let assignment = seats.iter().find(|row| row.user_id == target);
+        Ok(ApiReply::ok(json!({
+            "product": self.team.product, "ownerKind": "TENANT", "ownerId": self.team.tenant_id,
+            "userId": target, "seatId": assignment.map(|row| &row.seat_id),
+        })))
+    }
+
     async fn summary(&self) -> ApiResult<ApiReply> {
         let (seats, capacity) = self.read_snapshot(self.context.now).await?;
         let (seats, capacity) = self.current_snapshot(seats, capacity, None).await?;

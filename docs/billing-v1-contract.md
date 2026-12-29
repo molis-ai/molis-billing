@@ -213,3 +213,9 @@ Billing 每页都向 Auth 复核会话和平台 `AUDIT_READ`。Auth 授权端须
 | 平台管理月账单保存 | `billing.admin.statements.save` |
 | 平台管理订单退款 | `billing.admin.order.refund` |
 | 平台管理解除限流 | `billing.admin.abuse.release` |
+
+### Work 项目授权的内部席位核验
+
+Work 通过服务绑定调用 `GET /internal/v1/work/seat?product=WORK&ownerKind=TENANT&ownerId=<tenant>`。请求携带有效团队成员的 Bearer、内部通道凭据、调用人 `X-Molis-Work-Subject` 和要核验的单一成员 `X-Molis-Seat-Subject`。调用人必须与 Auth 核验的用户一致。公开入口不开放该路由。
+
+响应只包含 `product`、`ownerKind`、`ownerId`、`userId` 和当前分配标识 `seatId`。没有有效席位时标识为 `null`。调用失败与明确无席位分别处理。Work 只在服务端比较分配标识，避免旧授权在撤席再分配后自动恢复。普通席位列表继续执行原有的本人可见策略。
