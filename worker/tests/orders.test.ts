@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createHmac, randomBytes } from 'node:crypto'
 import { test, type TestContext } from 'node:test'
 import { startLocalRuntime } from '../scripts/local-runtime.mjs'
-import { applySchema, seedPlans } from './d1-fixture.ts'
+import { applySchema, seedPlans, sqlFile } from './d1-fixture.ts'
 
 const origin = 'https://billing.internal'
 const base = '/api/v1'
@@ -589,6 +589,293 @@ if (process.env.BILLING_ORDER_TEST_NO_MOCK === '1') {
     )
   })
 
+  async function publishHighV2(f: Awaited<ReturnType<typeof setup>>, high: string, rank = 2) {
+    await f.db.batch([
+      f.db
+        .prepare(
+          `INSERT INTO billing_plan_version
+          (plan_id, plan_version, product, owner_kind, name, currency, monthly_price_minor,
+           yearly_price_minor, monthly_credits, ai_revenue_minor, seat_limit, tier_rank)
+          SELECT plan_id, 2, product, owner_kind, name, currency, 100, 1000, 1, 1, seat_limit, ?
+          FROM billing_plan_version WHERE plan_id=? AND plan_version=1`,
+        )
+        .bind(rank, high),
+      f.db.prepare('UPDATE billing_plan SET current_version=2 WHERE plan_id=?').bind(high),
+    ])
+  }
+
+  test('a lower rank on the same plan cannot rewrite a paid version or create a renewal', async (t) => {
+    const f = await setup(t)
+    const now = at('2027-01-01T00:00:00Z')
+    await f.db.batch((await sqlFile('seeds/local-test-plans.sql')).map((sql) => f.db.prepare(sql)))
+    for (const [tenant, planId] of [
+      [undefined, 'work-personal-pro'],
+      ['tier-team', 'work-team-growth'],
+    ] as const) {
+      const scope = { now, tenant }
+      const create = (interval: string, time = now) =>
+        f.call('/orders', { tenant, now: time }, 'POST', { planId, interval })
+      const original = await data(f.pay(await data(create('MONTH'), 201), scope))
+      await publishHighV2(f, planId, 1)
+      const { currentPeriod } = await data(f.call('/subscriptions', scope))
+      const { items } = await data(f.call('/catalog/plans', scope))
+      const offer = items.find((p) => p.planId === planId)
+      assert.deepEqual(
+        [currentPeriod.planVersion, currentPeriod.tierRank, offer.planVersion, offer.tierRank],
+        [1, 2, 2, 1],
+      )
+      const count = await f.count('billing_order')
+      for (const interval of ['MONTH', 'YEAR']) {
+        await error(create(interval), 409, 'PLAN_DOWNGRADE_FORBIDDEN')
+      }
+      assert.equal(await f.count('billing_order'), count)
+      const later = await data(create('YEAR', original.servicePeriod.endsAt), 201)
+      assert.equal(later.planVersion, 2)
+    }
+  })
+
+  test('high tier v1 renews at v2 without losing rank', async (t) => {
+    const f = await setup(t)
+    const now = at('2027-01-01T00:00:00Z')
+    await f.db.batch((await sqlFile('seeds/local-test-plans.sql')).map((sql) => f.db.prepare(sql)))
+    for (const [tenant, planId] of [
+      [undefined, 'work-personal-pro'],
+      ['tier-team', 'work-team-growth'],
+    ] as const) {
+      const scope = { now, tenant }
+      const create = () => f.call('/orders', scope, 'POST', { planId, interval: 'MONTH' })
+      await data(f.pay(await data(create(), 201), scope))
+      await publishHighV2(f, planId)
+      const renewal = await data(create(), 201)
+      assert.equal(renewal.planVersion, 2)
+      await data(f.pay(renewal, scope))
+      const { currentPeriod, futurePeriod } = await data(f.call('/subscriptions', scope))
+      assert.deepEqual(
+        [
+          currentPeriod.planVersion,
+          currentPeriod.tierRank,
+          futurePeriod.planVersion,
+          futurePeriod.tierRank,
+        ],
+        [1, 2, 2, 2],
+      )
+    }
+  })
+
+  test('tierRank controls order creation even when higher tiers cost less and grant fewer credits', async (t) => {
+    const f = await setup(t)
+    const now = at('2027-01-01T00:00:00Z')
+    await f.db.batch((await sqlFile('seeds/local-test-plans.sql')).map((sql) => f.db.prepare(sql)))
+    for (const [tenant, low, high] of [
+      [undefined, 'work-personal-sync', 'work-personal-pro'],
+      ['tier-team', 'work-team-starter', 'work-team-growth'],
+    ] as const) {
+      const scope = { now, tenant }
+      const { items } = await data(f.call('/catalog/plans', scope))
+      const ranks = items.map((p) => [p.planId, p.tierRank])
+      assert.deepEqual(
+        ranks,
+        [
+          [high, 2],
+          [low, 1],
+        ].sort(),
+      )
+      await publishHighV2(f, high)
+      const create = (planId: string, interval = 'MONTH', time = now) =>
+        f.call('/orders', { tenant, now: time }, 'POST', { planId, interval })
+      const first = await data(create(low, 'YEAR'), 201)
+      const paid = await data(f.pay(first, scope))
+      assert.equal((await data(f.call('/subscriptions', scope))).currentPeriod.tierRank, 1)
+      const peer = tenant ? team : personal
+      await f.db
+        .prepare("UPDATE billing_plan SET sale_status='ON_SALE' WHERE plan_id=?")
+        .bind(peer)
+        .run()
+      await error(create(peer), 409, 'PLAN_DOWNGRADE_FORBIDDEN')
+      await data(create(low, 'MONTH'), 201)
+      const upgrade = await data(create(high), 201)
+      assert.deepEqual(
+        [upgrade.planVersion, upgrade.status, upgrade.amountMinor, upgrade.monthlyCredits],
+        [2, 'PENDING_PAYMENT', 100, 1],
+      )
+      assert.equal((await data(f.call('/subscriptions', scope))).currentPeriod.orderId, first.id)
+      const before = await data(f.call('/credits/balance', scope))
+      const snapshot = await data(f.call('/subscriptions', scope))
+      assert.equal(snapshot.currentPeriod.endsAt, paid.servicePeriod.endsAt)
+      assert.equal(snapshot.currentPeriod.startsAt, now)
+      assert.equal(snapshot.currentPeriod.interval, 'YEAR')
+      assert.equal(snapshot.futurePeriod, null)
+      assert.equal(before.currentCreditPeriod.startsAt, now)
+      assert.ok(before.currentCreditPeriod.expiresAt < snapshot.currentPeriod.endsAt)
+      assert.equal(before.available, snapshot.currentPeriod.monthlyCredits)
+      assert.equal(before.reserved, 0)
+      // Both payments at the same instant would create a zero-length service.
+      await error(f.pay(upgrade, scope), 409, 'VERSION_CONFLICT')
+      assert.deepEqual(await data(f.call('/credits/balance', scope)), before)
+      assert.equal((await data(f.call('/subscriptions', scope))).currentPeriod.orderId, first.id)
+      const deadline = { tenant, now: upgrade.paymentExpiresAt }
+      await error(f.pay(upgrade, deadline), 409, 'ORDER_EXPIRED')
+      assert.deepEqual(await data(f.call('/subscriptions', deadline)), snapshot)
+      assert.deepEqual(await data(f.call('/credits/balance', deadline)), before)
+      const later = { tenant, now: paid.servicePeriod.endsAt }
+      const top = await data(create(high, 'MONTH', later.now), 201)
+      const active = await data(f.pay(top, later))
+      assert.equal((await data(f.call('/subscriptions', later))).currentPeriod.tierRank, 2)
+      for (const interval of ['MONTH', 'YEAR']) {
+        await error(create(low, interval, later.now), 409, 'PLAN_DOWNGRADE_FORBIDDEN')
+      }
+      await data(create(low, 'MONTH', active.servicePeriod.endsAt), 201)
+    }
+  })
+
+  for (const tenant of [undefined, 'tier-team']) {
+    test(`frozen rank rejects a stale lower order at payment (${tenant ?? 'user'})`, async (t) => {
+      const f = await setup(t)
+      const start = at('2027-01-31T14:00:00Z')
+      const planId = tenant ? team : personal
+      const scope = { tenant, now: start }
+      const old = await data(f.create(scope, 'YEAR'), 201)
+      await publishHighV2(f, planId)
+      const active = await data(f.pay(await data(f.create(scope), 201), scope))
+      const later = { tenant, now: start + 100 }
+      await error(f.pay(old, later), 409, 'PLAN_DOWNGRADE_FORBIDDEN')
+      await error(f.notify(f.event(old), later.now), 409, 'PLAN_DOWNGRADE_FORBIDDEN')
+      const current = await data(f.call('/subscriptions', later))
+      assert.equal(current.currentPeriod.orderId, active.id)
+      assert.equal(current.futurePeriod, null)
+      assert.equal((await data(f.call('/orders/' + old.id, later))).status, 'PENDING_PAYMENT')
+      assert.equal(await f.count('billing_payment_event'), 1)
+    })
+
+    test(`same plan upgrade at annual refresh revokes only the untouched monthly grant (${tenant ?? 'user'})`, async (t) => {
+      const f = await setup(t)
+      const start = at('2027-01-31T14:00:00Z')
+      const cut = at('2027-02-28T14:00:00Z')
+      const scope = { tenant, now: start }
+      const active = await data(f.pay(await data(f.create(scope, 'YEAR', 'Etc/UTC'), 201), scope))
+      await publishHighV2(f, tenant ? team : personal, 3)
+      const pending = await data(f.create({ tenant, now: cut - 100 }, 'MONTH', 'Etc/UTC'), 201)
+      const read = (now: number) => data(f.call('/credits/balance', { tenant, now }))
+      const before = await read(cut)
+      assert.equal(before.currentCreditPeriod.startsAt, cut)
+      const success = await data(f.notify(f.event(pending), cut))
+      assert.equal(success.servicePeriod.startsAt, cut)
+      assert.equal(success.servicePeriod.endsAt, at('2027-03-28T14:00:00Z'))
+      assert.deepEqual(await data(f.pay(pending, { tenant, now: cut + 1 })), success)
+      const refreshed = await data(f.call('/subscriptions', { tenant, now: cut }))
+      assert.equal(refreshed.currentPeriod.tierRank, 3)
+      assert.equal(refreshed.futurePeriod, null)
+      assert.equal((await read(cut)).available, 1)
+      assert.equal((await read(cut + 1)).available, 1)
+      assert.equal((await read(active.servicePeriod.endsAt)).available, 0)
+      const history = await f.db
+        .prepare(
+          'SELECT status,available,expired,granted FROM billing_credit_period WHERE order_id=? ORDER BY month_index',
+        )
+        .bind(active.id)
+        .all()
+      assert.equal(history.results.length, 2)
+      assert.deepEqual(history.results[1], {
+        status: 'REVOKED',
+        available: 0,
+        expired: before.granted,
+        granted: before.granted,
+      })
+      assert.equal(await f.count('billing_credit_period'), 3)
+    })
+  }
+
+  test('an earlier checkout cannot discard a first purchase made in the same millisecond', async (t) => {
+    const f = await setup(t)
+    await f.db.batch((await sqlFile('seeds/local-test-plans.sql')).map((sql) => f.db.prepare(sql)))
+    const now = at('2027-01-31T14:00:00Z')
+    const create = (planId: string) =>
+      data(f.call('/orders', { now }, 'POST', { planId, interval: 'MONTH' }), 201)
+    const stale = await create('work-personal-pro')
+    const low = await data(f.pay(await create('work-personal-sync'), { now }))
+    const fresh = await create('work-personal-pro')
+    const when = { now: now + 10000 }
+    await error(f.pay(stale, when), 409, 'VERSION_CONFLICT')
+    await error(f.notify(f.event(stale), when.now), 409, 'VERSION_CONFLICT')
+    const sub = await data(f.call('/subscriptions', when))
+    assert.equal(sub.currentPeriod.orderId, low.id)
+    assert.equal(sub.futurePeriod, null)
+    assert.equal(await f.count('billing_payment_event'), 1)
+    assert.equal(await f.count('billing_credit_period'), 1)
+    const paid = await data(f.pay(fresh, when))
+    assert.equal(paid.servicePeriod.startsAt, when.now)
+    assert.equal(await f.count('billing_credit_period'), 2)
+  })
+
+  test('upgrade confirmation, callback and rollback share one cutover and one grant', async (t) => {
+    const f = await setup(t)
+    await f.db.batch((await sqlFile('seeds/local-test-plans.sql')).map((sql) => f.db.prepare(sql)))
+    const start = at('2027-01-31T14:00:00Z')
+    const cut = start + 10000
+    const create = (planId: string, now: number) =>
+      data(
+        f.call('/orders', { now }, 'POST', {
+          planId,
+          interval: 'YEAR',
+          billingTimeZone: 'Etc/UTC',
+        }),
+        201,
+      )
+    const first = await data(f.pay(await create('work-personal-sync', start), { now: start }))
+    const order = await create('work-personal-pro', start + 1000)
+    const second = await create('work-personal-pro', start + 2000)
+    const simultaneous = await create('work-personal-pro', cut)
+    const balance = () => data(f.call('/credits/balance', { now: cut }))
+    const sub = () => data(f.call('/subscriptions', { now: cut }))
+    const snapshot = async () => [
+      await balance(),
+      await sub(),
+      await f.count('billing_payment_event'),
+      await f.count('billing_credit_ledger'),
+      await f.count('billing_idempotency_receipt'),
+    ]
+    const before = await snapshot()
+    const opts = { now: cut, key: 'retry-upgrade' }
+    await error(f.pay(order, { ...opts, failAfterGrant: true }), 503, 'BILLING_UNAVAILABLE')
+    assert.deepEqual(await snapshot(), before)
+    const replies = await Promise.all([
+      data(f.pay(order, opts)),
+      data(f.notify(f.event(order), cut)),
+    ])
+    assert.deepEqual(replies[0], replies[1])
+    const paid = replies[0]
+    assert.equal(paid.paidAt, cut)
+    assert.equal(paid.servicePeriod.startsAt, cut)
+    assert.equal(paid.refundable, false)
+    assert.equal(paid.servicePeriod.endsAt, at('2028-01-31T14:00:10Z'))
+    assert.deepEqual(await data(f.pay(order, opts)), paid)
+    assert.deepEqual(
+      await data(f.notify(f.event(order, { eventId: 'second-notice' }), cut + 1)),
+      paid,
+    )
+    await error(f.pay(second, { now: cut + 1 }), 409, 'VERSION_CONFLICT')
+    const afterUpgrade = await snapshot()
+    await error(f.pay(simultaneous, { now: cut }), 409, 'VERSION_CONFLICT')
+    await error(f.notify(f.event(simultaneous), cut + 1), 409, 'VERSION_CONFLICT')
+    assert.deepEqual(await snapshot(), afterUpgrade)
+    assert.equal((await sub()).currentPeriod.orderId, order.id)
+    assert.equal((await sub()).futurePeriod, null)
+    assert.equal(
+      (await data(f.call('/orders/' + first.id, { now: cut }))).servicePeriod.endsAt,
+      cut,
+    )
+    assert.equal((await balance()).available, order.monthlyCredits)
+    assert.equal((await balance()).currentCreditPeriod.expiresAt, at('2027-02-28T14:00:10Z'))
+    assert.equal(await f.count('billing_credit_period'), 2)
+    assert.equal(await f.count('billing_order_service_period'), 2)
+    assert.equal(await f.count('billing_credit_ledger'), 3)
+    // An actual renewal created after cutover in that same millisecond is valid.
+    const renewal = await create('work-personal-pro', cut)
+    const renewed = await data(f.pay(renewal, { now: cut + 2 }))
+    assert.equal(renewed.servicePeriod.startsAt, paid.servicePeriod.endsAt)
+    assert.equal((await sub()).futurePeriod.orderId, renewal.id)
+  })
+
   test('A05 two admins can pay only one future term, with a stable boundary and no advance grant', async (t) => {
     const f = await setup(t)
     const tenant = 'team-fixture'
@@ -632,6 +919,15 @@ if (process.env.BILLING_ORDER_TEST_NO_MOCK === '1') {
     const subscription = await data(f.call('/subscriptions', { now, tenant }))
     assert.equal(subscription.paidThroughAt, endFuture)
     assert.equal(subscription.futurePeriod.orderId, won.id)
+    await error(
+      f.call('/orders', { tenant, now }, 'POST', { planId: 'missing', interval: 'MONTH' }),
+      404,
+      'NOT_FOUND',
+    )
+    assert.deepEqual(
+      [subscription.currentPeriod.tierRank, subscription.futurePeriod.tierRank],
+      [1, 1],
+    )
     assert.equal(subscription.currentPeriod.orderId, first.id)
     const members = await data(f.call('/subscriptions', { now, tenant, actor: 'member' }))
     assert.equal(Object.hasOwn(members.currentPeriod, 'orderId'), false)
@@ -759,8 +1055,36 @@ if (process.env.BILLING_ORDER_TEST_NO_MOCK === '1') {
     const cutoff = at('2027-07-12T07:30:00Z')
     const first = await data(f.create({ now: start, tenant }), 201)
     await data(f.pay(first, { now: start, tenant }))
-    const next = await data(f.create({ now, tenant }, 'YEAR', 'America/New_York'), 201)
+    const next = await data(
+      f.create({ now, tenant, key: 'future-year' }, 'YEAR', 'America/New_York'),
+      201,
+    )
     await data(f.pay(next, { now, tenant }))
+    await f.db.batch([
+      f.db.prepare(`INSERT INTO billing_plan_version
+        (plan_id, plan_version, product, owner_kind, name, currency, monthly_price_minor,
+         yearly_price_minor, monthly_credits, ai_revenue_minor, seat_limit, tier_rank)
+        SELECT 'team-upgrade', 1, product, owner_kind, name, currency, 100, 1000, 1, 1, seat_limit, 2
+        FROM billing_plan_version WHERE plan_id='work-team-test' AND plan_version=1`),
+      f.db.prepare(`INSERT INTO billing_plan
+        (plan_id, product, owner_kind, sale_status, current_version, updated_at)
+        VALUES ('team-upgrade', 'WORK', 'TENANT', 'ON_SALE', 1, 0)`),
+    ])
+    const upgrade = (time: number) =>
+      f.call('/orders', { tenant, now: time }, 'POST', {
+        planId: 'team-upgrade',
+        interval: 'MONTH',
+      })
+    assert.equal(
+      (await data(f.create({ now, tenant, key: 'future-year' }, 'YEAR', 'America/New_York'), 201))
+        .id,
+      next.id,
+    )
+    const before = await f.count('billing_order')
+    await error(f.create({ tenant, now }), 409, 'RENEWAL_ALREADY_PURCHASED')
+    await error(upgrade(now), 409, 'RENEWAL_ALREADY_PURCHASED')
+    assert.equal(await f.count('billing_order'), before)
+    await error(f.refund(next, { tenant, now, actor: 'member' }), 403, 'FORBIDDEN')
     const sh = await data(
       f.call(`/orders/${next.id}`, { tenant, now: cutoff - 1, actor: 'admin-sh' }),
     )
@@ -813,6 +1137,7 @@ if (process.env.BILLING_ORDER_TEST_NO_MOCK === '1') {
         .first('n'),
       0,
     )
+    await data(upgrade(cutoff - 1), 201)
     const replacement = await data(f.create({ now: cutoff - 1, tenant }), 201)
     assert.equal(
       (await data(f.pay(replacement, { now: cutoff - 1, tenant }))).servicePeriod.startsAt,
@@ -828,6 +1153,7 @@ if (process.env.BILLING_ORDER_TEST_NO_MOCK === '1') {
       (await data(f.call('/subscriptions', { now: cutoff, tenant }))).currentPeriod.orderId,
       replacement.id,
     )
+    await data(upgrade(cutoff), 201)
     const unused = await data(f.create({ now: start }, 'YEAR'), 201)
     await data(f.pay(unused, { now: start }))
     await error(f.refund(unused, { now: start + 1 }), 409, 'ORDER_NOT_REFUNDABLE')

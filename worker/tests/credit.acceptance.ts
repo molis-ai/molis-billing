@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
 import { test, type TestContext } from 'node:test'
 import { startLocalRuntime } from '../scripts/local-runtime.mjs'
 import { applySchema, seedPlans } from './d1-fixture.ts'
@@ -754,3 +755,302 @@ test('cron continues after one subject fails and purges expired receipts', async
     0,
   )
 })
+
+// Exercise the exact D1 statements without exposing a fulfillment route or changing
+// the payment fixture. Only the isolated database supplies the confirmed order fact.
+async function upgradeStatements() {
+  const source = await readFile(new URL('../rust/src/credit/periods.rs', import.meta.url), 'utf8')
+  const batch = source.split('const UPGRADE_BATCH:')[1].split('];')[0]
+  const statements = [...batch.matchAll(/\(\s*(\d+),\s*r"([^"]+)",?\s*\)/g)]
+  assert.equal(statements.length, 11)
+  return statements.map(([, count, sql]) => ({ count: Number(count), sql }))
+}
+
+for (const [interval, used, reserved, replacement, submit] of [
+  ['MONTH', 0, 0, 'MONTH'],
+  ['MONTH', 20, 0, 'MONTH'],
+  ['MONTH', 50, 0, 'MONTH'],
+  ['YEAR', 20, 10, 'YEAR'],
+  ['YEAR', 0, 0, 'MONTH'],
+  ['YEAR', 20, 10, 'MONTH', 11000],
+  ['YEAR', 20, 10, 'MONTH', 180999],
+  ['YEAR', 20, 10, 'MONTH', 181000],
+] as const) {
+  test(`upgrade domain ${interval} to ${replacement} used=${used} reserved=${reserved}${submit ? ' CAP at ' + submit : ''}`, async (t) => {
+    const { db, call, rows, balance } = await testFixture(t)
+    const paidAt = first + 10_000
+    const refresh = next + 10_000
+    const end = replacement === 'YEAR' ? Date.UTC(2028, 0, 31, 14, 0, 10) : refresh
+    await db.batch([
+      db.prepare(`INSERT INTO billing_plan_version
+      (plan_id,plan_version,product,owner_kind,name,currency,monthly_price_minor,yearly_price_minor,monthly_credits,seat_limit)
+      VALUES ('low',1,'WORK','TENANT','low','CNY',1000,10000,50,5)`),
+      db.prepare(`INSERT INTO billing_plan(plan_id,product,owner_kind,sale_status,current_version,updated_at)
+      VALUES ('low','WORK','TENANT','ON_SALE',1,0)`),
+      db.prepare(`INSERT INTO billing_plan_version
+        (plan_id,plan_version,product,owner_kind,name,currency,monthly_price_minor,yearly_price_minor,monthly_credits,seat_limit,tier_rank)
+        SELECT plan_id,2,product,owner_kind,name,currency,monthly_price_minor,yearly_price_minor,monthly_credits,seat_limit,2
+        FROM billing_plan_version WHERE plan_id='work-team-test' AND plan_version=1`),
+      db.prepare("UPDATE billing_plan SET current_version=2 WHERE plan_id='work-team-test'"),
+      db
+        .prepare(
+          `INSERT INTO billing_order
+      (id,product,owner_kind,owner_id,actor_user_id,plan_id,plan_version,interval,currency,
+       amount_minor,monthly_credits,billing_time_zone,status,created_at,payment_expires_at)
+      SELECT plan_id,'WORK','TENANT','team-1','user-1',plan_id,plan_version,CASE WHEN plan_id='low' THEN ?1 ELSE ?2 END,currency,
+       CASE WHEN (CASE WHEN plan_id='low' THEN ?1 ELSE ?2 END)='YEAR' THEN yearly_price_minor ELSE monthly_price_minor END,monthly_credits,
+       'Etc/UTC','PENDING_PAYMENT',?,? FROM billing_plan_version WHERE (plan_id,plan_version) IN (('low',1),('work-team-test',2))`,
+        )
+        .bind(interval, replacement, first - 1, first + 1799999),
+    ])
+    const old = {
+      orderId: 'low',
+      owner: team,
+      planId: 'low',
+      monthlyCredits: 50,
+      interval,
+      rejectAfterGrant: false,
+    }
+    assert.equal((await call(checkout, first, old)).status, 200)
+    if (used)
+      assert.equal(
+        (
+          await call(
+            internal + '/consume',
+            first + 1,
+            { ...usage('used', first + 1), amount: used },
+            'used',
+          )
+        ).status,
+        200,
+      )
+    let path = ''
+    if (reserved) {
+      const hold = await call(
+        internal + '/holds',
+        first + 1000,
+        { ...usage('flight', first + 1000), amount: reserved },
+        'flight',
+      )
+      assert.equal(hold.status, 201)
+      assert.equal(hold.data.hold.expiresAt, first + 181000)
+      path = internal + '/holds/' + hold.data.hold.id
+    }
+    const [prior] = await rows(
+      "SELECT id,available FROM billing_credit_period WHERE order_id='low'",
+    )
+    assert.equal(prior.available, 50 - used - reserved)
+    const args = [
+      prior.id,
+      'work-team-test',
+      paidAt,
+      'upgrade-request',
+      'fresh',
+      end,
+      refresh,
+      'WORK',
+      'TENANT',
+      team.id,
+      'Etc/UTC',
+      '500',
+    ]
+    const statements = await upgradeStatements()
+    const apply = () =>
+      db.batch(statements.map(({ count, sql }) => db.prepare(sql).bind(...args.slice(0, count))))
+    const before = await rows('SELECT * FROM billing_credit_period')
+    const previousLedger = await rows('SELECT * FROM billing_credit_ledger ORDER BY id')
+    await assert.rejects(apply(), /billing_write_guard/)
+    assert.deepEqual(await rows('SELECT * FROM billing_credit_period'), before)
+    await db.prepare("UPDATE billing_order SET status='EXPIRED' WHERE id='work-team-test'").run()
+    await assert.rejects(apply(), /billing_write_guard/)
+    assert.deepEqual(await rows('SELECT * FROM billing_credit_period'), before)
+    await db
+      .prepare(
+        `UPDATE billing_order SET status='PAID',paid_at=?,payment_provider='domain',
+      provider_payment_id='confirmed' WHERE id='work-team-test'`,
+      )
+      .bind(paidAt)
+      .run()
+    // A late unique-key error must roll back the entire batch, including expiry.
+    args[4] = 'subscription-low'
+    await assert.rejects(apply(), /UNIQUE/)
+    assert.deepEqual(await rows('SELECT * FROM billing_credit_period'), before)
+    args[4] = 'fresh'
+    await apply()
+    assert.deepEqual(
+      await rows("SELECT id,status,amount_minor FROM billing_order WHERE id='low'"),
+      [{ id: 'low', status: 'PAID', amount_minor: interval === 'YEAR' ? 10000 : 1000 }],
+    )
+    const history = await rows('SELECT * FROM billing_credit_ledger ORDER BY id')
+    for (const entry of previousLedger)
+      assert.deepEqual(
+        history.find((row) => row.id === entry.id),
+        entry,
+      )
+    assert.equal(history.length, previousLedger.length + 2)
+    await assert.rejects(apply(), /billing_write_guard/)
+    assert.deepEqual(await rows('SELECT * FROM billing_credit_ledger ORDER BY id'), history)
+    assert.deepEqual(
+      await rows(
+        "SELECT ends_at,revoked_at,credits_complete FROM billing_order_service_period WHERE order_id='low'",
+      ),
+      [{ ends_at: paidAt, revoked_at: null, credits_complete: 1 }],
+    )
+    assert.deepEqual(
+      await rows(
+        "SELECT amount_minor,monthly_credits FROM billing_order WHERE id='work-team-test'",
+      ),
+      [{ amount_minor: replacement === 'YEAR' ? 30000 : 3000, monthly_credits: 500 }],
+    )
+    assert.deepEqual(
+      await rows(
+        "SELECT starts_at,ends_at,anchor_at FROM billing_order_service_period JOIN billing_subscription ON subscription_id=id WHERE order_id='work-team-test'",
+      ),
+      [{ starts_at: paidAt, ends_at: end, anchor_at: paidAt }],
+    )
+    assert.deepEqual(
+      await rows(
+        "SELECT available,consumed,expired FROM billing_credit_period WHERE order_id='low'",
+      ),
+      [{ available: 0, consumed: used, expired: 50 - used }],
+    )
+    const current = (await balance(paidAt)).data
+    assert.equal(current.available, 500)
+    assert.deepEqual(current.currentCreditPeriod, { startsAt: paidAt, expiresAt: refresh })
+    const capInput = (occurredAt: number) => ({
+      ...usage('flight', occurredAt),
+      mode: 'CAP_TO_HOLD',
+      requestedUnits: '4',
+      procurement: {
+        attemptId: 'upgrade-flight',
+        promptId: 'general.chat',
+        provider: 'deepseek',
+        model: 'molis/deepseek-flash',
+        pricingVersion: 'v2026.12',
+        usageSource: 'OFFICIAL',
+        attribution: 'USER',
+        estimatedInputTokens: '1',
+        estimatedOutputTokens: '1',
+        inputHitTokens: '0',
+        inputMissTokens: '1',
+        outputTokens: '1',
+        costMicroCny: '1',
+        holdOverrunMicroCny: '0',
+        abortRiskMicroCny: '0',
+        occurredAt,
+      },
+    })
+    if (submit) {
+      const at = first + submit
+      const input = capInput(first + 5000)
+      const settle = (key: string) => call(path + '/settle', at, input, key)
+      const fresh = () =>
+        rows("SELECT * FROM billing_credit_period WHERE order_id='work-team-test'")
+      const snapshot = await fresh()
+      const [cap, retry] = await Promise.all([settle('cap-submit'), settle('cap-submit')])
+      assert.equal(cap.status, 200, JSON.stringify(cap))
+      assert.deepEqual(retry, cap)
+      assert.deepEqual(await settle('same-attempt'), cap)
+      const expired = submit === 181000
+      const billed = expired ? 0 : 4
+      assert.equal(cap.data.hold.expired, 10 - billed)
+      assert.equal(cap.data.hold.settled, billed)
+      assert.equal(cap.data.hold.released, 0)
+      assert.equal(cap.data.settledSegments.length, expired ? 0 : 1)
+      if (expired) {
+        assert.equal(cap.data.reconciliationReason, 'HOLD_EXPIRED')
+        assert.equal(cap.data.procurement, null)
+      } else {
+        assert.equal(cap.data.hold.status, 'CLOSED')
+        assert.equal(cap.data.settledSegments[0].amount, 4)
+        assert.equal(cap.data.settledSegments[0].occurredAt, first + 5000)
+      }
+      const release = () => call(path + '/release', at + 1, usage('flight', at + 1), 'release-cap')
+      const released = await release()
+      assert.equal(released.status, 200)
+      assert.deepEqual(await release(), released)
+      assert.deepEqual(await fresh(), snapshot)
+      assert.deepEqual(
+        await rows(
+          "SELECT available,reserved,consumed,expired FROM billing_credit_period WHERE order_id='low'",
+        ),
+        [{ available: 0, reserved: 0, consumed: 20 + billed, expired: 30 - billed }],
+      )
+      assert.deepEqual(
+        await rows(
+          'SELECT order_id,reserved_units,billed_units,released_units FROM billing_ai_procurement',
+        ),
+        expired
+          ? []
+          : [{ order_id: 'low', reserved_units: 10, billed_units: 4, released_units: 6 }],
+      )
+      assert.deepEqual(
+        await rows(
+          "SELECT kind,delta_expired,delta_consumed,delta_available,delta_reserved FROM billing_credit_ledger WHERE kind IN ('SETTLE','RELEASE')",
+        ),
+        expired
+          ? []
+          : [
+              {
+                kind: 'SETTLE',
+                delta_expired: -4,
+                delta_consumed: 4,
+                delta_available: 0,
+                delta_reserved: 0,
+              },
+            ],
+      )
+    } else if (reserved) {
+      const at = paidAt + 1
+      const finish = usage('flight', at)
+      // Work that occurred after cutover cannot use the earlier reservation.
+      const cap = await call(path + '/settle', at, capInput(at), 'upgrade-cap')
+      assert.equal(cap.status, 200, JSON.stringify(cap))
+      assert.equal(cap.data.reconciliationReason, 'HOLD_EXPIRED')
+      assert.deepEqual(cap.data.settledSegments, [])
+      assert.equal((await balance(at)).data.available, 500)
+      const mixed = capInput(first + 5000)
+      mixed.procurement.occurredAt = paidAt
+      mixed.procurement.attemptId = 'mixed-time'
+      const rejected = await call(path + '/settle', at, mixed, 'mixed-time')
+      assert.equal(rejected.data.reconciliationReason, 'HOLD_EXPIRED')
+      assert.deepEqual(await rows('SELECT attempt_id FROM billing_ai_procurement'), [])
+      const body = { ...finish, segments: [{ occurredAt: at, amount: 4 }] }
+      const over = { ...finish, segments: [{ occurredAt: at, amount: 11 }] }
+      assert.equal((await call(path + '/settle', at, over, 'over')).status, 402)
+      const settled = await call(path + '/settle', at, body, 'old-settle')
+      assert.equal(settled.status, 200, JSON.stringify(settled))
+      assert.deepEqual(await call(path + '/settle', at, body, 'old-settle'), settled)
+      const release = await call(path + '/release', at, finish, 'old-release')
+      assert.equal(release.status, 200)
+      assert.equal(release.data.hold.status, 'CLOSED')
+      assert.equal(release.data.hold.expired, 6)
+      assert.deepEqual(await call(path + '/release', at, finish, 'old-release'), release)
+      assert.equal((await call(path + '/settle', at, body, 'after-close')).status, 402)
+      assert.deepEqual(
+        await rows(
+          "SELECT available,consumed,expired FROM billing_credit_period WHERE order_id='low'",
+        ),
+        [{ available: 0, consumed: 24, expired: 26 }],
+      )
+      assert.equal((await balance(at)).data.available, 500)
+      assert.equal(
+        (await rows("SELECT id FROM billing_credit_ledger WHERE kind='SETTLE'")).length,
+        1,
+      )
+    }
+    if (replacement === 'MONTH' && interval === 'YEAR') {
+      assert.equal((await balance(end + 90 * 86400000)).data.available, 0)
+    }
+    assert.equal((await balance(end)).data.available, 0)
+    assert.equal(
+      (await rows("SELECT id FROM billing_credit_period WHERE order_id='low'")).length,
+      1,
+    )
+    assert.equal((await rows("SELECT id FROM billing_order WHERE status='PAID'")).length, 2)
+    assert.equal(
+      (await rows("SELECT id FROM billing_credit_period WHERE order_id='work-team-test'")).length,
+      replacement === 'YEAR' ? 12 : 1,
+    )
+  })
+}

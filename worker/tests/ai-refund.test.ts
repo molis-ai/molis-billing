@@ -456,6 +456,16 @@ test('payment records rounded 0.6% fee once, replays without recharge, and freez
     .prepare("UPDATE billing_plan SET current_version=2 WHERE plan_id='work-rounding-test'")
     .run()
 
+  const nextQuote = await call('/api/v1/orders', 201, {
+    at: baseTime + 1_500,
+    key: 'round-next-create',
+    body: { planId: 'work-rounding-test', interval: 'MONTH' },
+  })
+  assert.deepEqual(
+    [nextQuote.planVersion, nextQuote.amountMinor, nextQuote.aiRevenueMinor],
+    [2, '2000', '800'],
+  )
+
   const paidAnnual = await call('/api/v1/orders/' + annual.id + '/mock-pay', 200, {
     at: baseTime + 2_000,
     key: 'round-year-pay',
@@ -493,15 +503,13 @@ test('payment records rounded 0.6% fee once, replays without recharge, and freez
     ),
     { amount_minor: '12500', ai_revenue_minor: '500', plan_version: 1 },
   )
-  const nextQuote = await call('/api/v1/orders', 201, {
+  const blocked = await helpers.send('/api/v1/orders', {
     at: baseTime + 3_000,
-    key: 'round-next-create',
+    key: 'round-locked-create',
     body: { planId: 'work-rounding-test', interval: 'MONTH' },
   })
-  assert.deepEqual(
-    [nextQuote.planVersion, nextQuote.amountMinor, nextQuote.aiRevenueMinor],
-    [2, '2000', '800'],
-  )
+  assert.equal(blocked.status, 409)
+  assert.equal(blocked.error.code, 'RENEWAL_ALREADY_PURCHASED')
 })
 
 test('A07 whole future refund keeps strict cutoff, subscription end and ORDER_NOT_REFUNDABLE', async (t) => {

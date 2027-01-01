@@ -15,6 +15,7 @@ WHERE NOT EXISTS (
   SELECT 1 FROM billing_plan_version v WHERE v.plan_id = seed.plan_id AND v.plan_version = 1
 );
 
+-- Shared with pre-0008 schema tests. Both plans inherit the baseline rank of 1.
 INSERT INTO billing_plan (plan_id, product, owner_kind, sale_status, current_version, updated_at)
 SELECT v.plan_id, v.product, v.owner_kind, 'ON_SALE', v.plan_version, v.created_at
 FROM billing_plan_version v

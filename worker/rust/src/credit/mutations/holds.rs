@@ -39,6 +39,7 @@ pub(in crate::credit) struct HoldRow {
     pub(crate) actor_user_id: String,
     pub(super) calling_service: String,
     pub(super) status: HoldStatus,
+    pub(super) upgraded: u8,
     pub(super) amount: Amount,
     pub(super) reserved: Amount,
     pub(super) settled: Amount,
@@ -171,7 +172,10 @@ pub(in crate::credit) fn read_hold(
     values.push(id.into());
     prepare(
         db,
-        "SELECT id, credit_period_id, reference_id, actor_user_id, calling_service,
+        "SELECT EXISTS (SELECT 1 FROM billing_credit_ledger l
+                    WHERE l.credit_period_id=billing_credit_hold.credit_period_id
+                      AND l.kind='EXPIRE' AND l.reference_id IS NOT NULL) AS upgraded,
+                    id, credit_period_id, reference_id, actor_user_id, calling_service,
                     status, CAST(amount AS TEXT) AS amount,
                     CAST(reserved AS TEXT) AS reserved,
                     CAST(settled AS TEXT) AS settled,
@@ -291,7 +295,14 @@ impl Write<'_> {
             amount: None,
             remaining_available: None,
         };
-        if row.status == HoldStatus::Open {
+        // The upgrade EXPIRE already accounted for the unused reservation.
+        // Close its settlement window without moving any units back to available.
+        if row.upgraded != 0 && row.status == HoldStatus::Expired {
+            hold.status = "CLOSED";
+            mutation
+                .statements
+                .extend(row.update(self.db, &hold, self.now)?);
+        } else if row.status == HoldStatus::Open {
             let period = period.ok_or(ApiError::BILLING_UNAVAILABLE)?;
             if period.id != row.credit_period_id {
                 return Err(ApiError::BILLING_UNAVAILABLE);

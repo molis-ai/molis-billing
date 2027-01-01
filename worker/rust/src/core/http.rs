@@ -56,6 +56,11 @@ impl ApiError {
     );
     pub(crate) const ORDER_NOT_REFUNDABLE: Self =
         Self::new(409, "ORDER_NOT_REFUNDABLE", "Order is not refundable");
+    pub(crate) const PLAN_DOWNGRADE_FORBIDDEN: Self = Self::new(
+        409,
+        "PLAN_DOWNGRADE_FORBIDDEN",
+        "Cannot downgrade an active plan",
+    );
     pub(crate) const PLAN_DISCONTINUED: Self =
         Self::new(409, "PLAN_DISCONTINUED", "Plan discontinued");
     pub(crate) const IDEMPOTENCY_CONFLICT: Self =

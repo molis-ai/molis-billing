@@ -14,6 +14,7 @@ use crate::core::{
     units::Amount,
 };
 use crate::maintenance::{ROLLUP_JOB, month_bounds};
+use crate::orders::period_revenue;
 
 use super::finance::{cost_minor_from_micro, gross_margin_bps, revenue_for_period};
 use super::query::{AdminQuery, valid_month};
@@ -52,6 +53,12 @@ struct RevenueRow {
     amount_minor: Amount,
     interval: Interval,
     ai_revenue_minor: Amount,
+}
+
+#[derive(Deserialize)]
+struct AnnualCloseout {
+    amount_minor: Amount,
+    first_unrecognized: usize,
 }
 
 #[derive(Deserialize)]
@@ -106,7 +113,28 @@ fn revenue_read(db: &D1Database, start: i64, end: i64) -> ApiResult<D1PreparedSt
         "SELECT c.month_index, CAST(o.amount_minor AS TEXT) AS amount_minor, o.interval,
                 CAST(o.ai_revenue_minor AS TEXT) AS ai_revenue_minor
          FROM billing_credit_period c JOIN billing_order o ON o.id=c.order_id
-         WHERE c.starts_at>=? AND c.starts_at<?",
+         WHERE c.starts_at>=? AND c.starts_at<? AND c.status<>'REVOKED'",
+        &[storage::integer(start)?, storage::integer(end)?],
+    )
+}
+
+// The upgrade batch uses the same ID for the audit and ledger rows.
+// Query by audit month even when the original grant started earlier.
+// The unique EXPIRE ledger entry links its audit to the last old period.
+// A grant revoked at the cutover has earned neither its share nor AI face value.
+fn closeouts_read(db: &D1Database, start: i64, end: i64) -> ApiResult<D1PreparedStatement> {
+    prepare(
+        db,
+        "SELECT CAST(o.amount_minor AS TEXT) AS amount_minor,
+                c.month_index + CASE WHEN c.status='REVOKED' THEN 0 ELSE 1 END AS first_unrecognized
+         FROM billing_audit a
+         JOIN billing_credit_ledger l ON l.id=a.id AND l.credit_period_id=a.target_id
+              AND l.kind='EXPIRE' AND l.audit_id=a.id
+         JOIN billing_credit_period c ON c.id=l.credit_period_id
+         JOIN billing_order o ON o.id=c.order_id
+         WHERE a.created_at>=? AND a.created_at<? AND a.operation='billing.credit.expire'
+           AND json_extract(a.details_json,'$.reason')='UPGRADE'
+           AND o.interval='YEAR' AND o.status='PAID'",
         &[storage::integer(start)?, storage::integer(end)?],
     )
 }
@@ -212,6 +240,7 @@ pub(super) async fn handle(request: &Request, db: &D1Database) -> ApiResult<ApiR
         rollup_result,
         statements_result,
         revenue_result,
+        closeouts_result,
         refunds_result,
         fees_result,
         cursor_result,
@@ -221,6 +250,7 @@ pub(super) async fn handle(request: &Request, db: &D1Database) -> ApiResult<ApiR
             rollup_read(db, month)?,
             statements_read(db, month)?,
             revenue_read(db, start, end)?,
+            closeouts_read(db, start, end)?,
             refunds_read(db, start, end)?,
             fees_read(db, start, end)?,
             cursor_read(db)?,
@@ -230,6 +260,7 @@ pub(super) async fn handle(request: &Request, db: &D1Database) -> ApiResult<ApiR
     let rollup_rows: Vec<RollupRow> = storage::rows(&rollup_result)?;
     let statement_rows: Vec<StatementRow> = storage::rows(&statements_result)?;
     let revenue_rows: Vec<RevenueRow> = storage::rows(&revenue_result)?;
+    let closeouts: Vec<AnnualCloseout> = storage::rows(&closeouts_result)?;
     let refund_rows: Vec<RefundRow> = storage::rows(&refunds_result)?;
     let fee_rows: Vec<FeeRow> = storage::rows(&fees_result)?;
     let cursor_row: Option<CursorRow> = storage::first_row(&cursor_result)?;
@@ -242,6 +273,15 @@ pub(super) async fn handle(request: &Request, db: &D1Database) -> ApiResult<ApiR
             revenue_for_period(row.amount_minor, row.interval, row.month_index)?,
         )?;
         ai_revenue_minor = add(ai_revenue_minor, row.ai_revenue_minor.wide())?;
+    }
+    for closeout in &closeouts {
+        let schedule = period_revenue(closeout.amount_minor, Interval::Year)?;
+        let remaining = schedule
+            .get(closeout.first_unrecognized..)
+            .ok_or(ApiError::BILLING_UNAVAILABLE)?;
+        for part in remaining {
+            gross_revenue_minor = add(gross_revenue_minor, part.wide())?;
+        }
     }
     let mut refund_minor: i128 = 0;
     for row in &refund_rows {
@@ -416,6 +456,7 @@ pub(super) async fn handle(request: &Request, db: &D1Database) -> ApiResult<ApiR
     let has_data = !rollup_rows.is_empty()
         || !statements.is_empty()
         || !revenue_rows.is_empty()
+        || !closeouts.is_empty()
         || !refund_rows.is_empty()
         || !fee_rows.is_empty();
     let data = json!({

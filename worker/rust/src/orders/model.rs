@@ -19,7 +19,7 @@ use crate::{
 
 use super::{revenue::RevenueBasis, service::PAYMENT_WINDOW_MS};
 
-const READ_ORDER: &str = "SELECT o.*, p.starts_at, p.ends_at, p.revoked_at
+const READ_ORDER: &str = "SELECT o.*, v.tier_rank, p.starts_at, p.ends_at, p.revoked_at
   FROM (
     SELECT id, product, owner_kind, owner_id, actor_user_id,
            plan_id, plan_version, interval, currency, billing_time_zone, status,
@@ -28,7 +28,8 @@ const READ_ORDER: &str = "SELECT o.*, p.starts_at, p.ends_at, p.revoked_at
            CAST(monthly_credits AS TEXT) AS monthly_credits,
            CAST(ai_revenue_minor AS TEXT) AS ai_revenue_minor
     FROM billing_order
-  ) o LEFT JOIN billing_order_service_period p ON p.order_id=o.id";
+  ) o JOIN billing_plan_version v ON v.plan_id=o.plan_id AND v.plan_version=o.plan_version
+  LEFT JOIN billing_order_service_period p ON p.order_id=o.id";
 const SCOPED: &str = "o.product=? AND o.owner_kind=? AND o.owner_id=?";
 
 #[derive(Clone, Copy)]
@@ -66,6 +67,7 @@ pub(super) struct Order {
     pub(crate) actor_user_id: String,
     pub(crate) plan_id: String,
     pub(crate) plan_version: i64,
+    tier_rank: i32,
     pub(crate) interval: Interval,
     pub(crate) currency: String,
     pub(crate) amount_minor: Amount,
@@ -102,6 +104,7 @@ impl Order {
             actor_user_id: user.user_id.clone(),
             plan_id: quote.plan_id.clone(),
             plan_version: quote.plan_version,
+            tier_rank: quote.tier_rank,
             interval,
             currency: quote.currency.clone(),
             amount_minor: quote.amount_minor(interval),
@@ -253,6 +256,7 @@ pub(super) struct ServicePeriod {
     pub(crate) plan_version: i64,
     #[serde(deserialize_with = "decode_entitlements")]
     pub(crate) entitlements: Entitlements,
+    tier_rank: i32,
     plan_name: String,
     interval: Interval,
     monthly_credits: Amount,
@@ -279,7 +283,7 @@ impl ServicePeriod {
     pub(crate) fn data(&self, show_order_id: bool) -> Value {
         let mut value = json!({
             "startsAt": self.starts_at, "endsAt": self.ends_at,
-            "planId": self.plan_id, "planVersion": self.plan_version, "planName": self.plan_name,
+            "planId": self.plan_id, "planVersion": self.plan_version, "planName": self.plan_name, "tierRank": self.tier_rank,
             "interval": self.interval, "monthlyCredits": self.monthly_credits,
             "aiRevenueMinor": self.ai_revenue_minor,
             "entitlements": self.entitlements,
@@ -338,7 +342,7 @@ impl Timeline {
         let mut values = params.to_vec();
         values.push(integer(now)?);
         let query = format!("SELECT p.order_id, p.subscription_id, p.month_offset, p.month_count, p.starts_at,
-               p.ends_at, s.anchor_at, s.billing_time_zone, o.plan_id, o.plan_version, v.name AS plan_name,
+               p.ends_at, s.anchor_at, s.billing_time_zone, o.plan_id, o.plan_version, v.tier_rank, v.name AS plan_name,
                o.interval, CAST(o.monthly_credits AS TEXT) AS monthly_credits,
                CAST(o.ai_revenue_minor AS TEXT) AS ai_revenue_minor, {ENTITLEMENTS}
             FROM billing_order_service_period p
@@ -367,15 +371,35 @@ impl Timeline {
         Ok(Self { current, future })
     }
 
-    pub(crate) fn require_plan(&self, plan_id: &str) -> ApiResult<()> {
-        if self
-            .current
-            .as_ref()
-            .or(self.future.as_ref())
-            .is_some_and(|p| p.plan_id != plan_id)
-        {
-            return Err(ApiError::VERSION_CONFLICT);
+    pub(super) fn require_available_period(&self) -> ApiResult<()> {
+        if self.future.is_some() {
+            return Err(ApiError::RENEWAL_ALREADY_PURCHASED);
         }
         Ok(())
+    }
+
+    pub(super) fn require_order_tier(&self, plan_id: &str, tier_rank: i32) -> ApiResult<()> {
+        if self.current.as_ref().is_some_and(|period| {
+            period.tier_rank > tier_rank
+                || (period.plan_id != plan_id && period.tier_rank == tier_rank)
+        }) {
+            return Err(ApiError::PLAN_DOWNGRADE_FORBIDDEN);
+        }
+        Ok(())
+    }
+
+    /// Both ranks come from the versions purchased, including a pending order
+    /// whose plan has since been retired or republished.
+    pub(super) fn is_upgrade(&self, order: &Order) -> ApiResult<bool> {
+        self.require_order_tier(&order.plan_id, order.tier_rank)?;
+        let Some(current) = &self.current else {
+            return Ok(false);
+        };
+        // A concurrent purchase changed the term after checkout. Do not turn
+        // a second upgrade into a renewal or replace an unreviewed new term.
+        if current.starts_at > order.created_at {
+            return Err(ApiError::VERSION_CONFLICT);
+        }
+        Ok(order.tier_rank > current.tier_rank)
     }
 }

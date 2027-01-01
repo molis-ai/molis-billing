@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto'
 import { test } from 'node:test'
 import { startLocalRuntime } from '../scripts/local-runtime.mjs'
 import { authFetch } from '../rust/src/runtime/foundation.js'
-import { applySchema, seedPlans } from './d1-fixture.ts'
+import { applySchema, seedPlans, sqlFile } from './d1-fixture.ts'
 
 const origin = 'https://billing.internal'
 const secret = randomBytes(32).toString('base64url')
@@ -91,6 +91,66 @@ function billingHeaders(credential = 'valid') {
 const catalogPath = '/api/v1/catalog/plans'
 const teamQuery = '?ownerKind=TENANT&ownerId=team-1'
 
+test('existing versions receive ranks in one batch without changing their immutable terms', async (t) => {
+  const runtime = startLocalRuntime({
+    bindings: { MOLIS_ENVIRONMENT: 'test', MOLIS_INTERNAL_SECRET: secret },
+    auth: authFixture().fetch,
+  })
+  t.after(() => runtime.dispose())
+  const db = await runtime.getD1Database('DB', 'billing')
+  const migration = async (file: string) =>
+    (await sqlFile('migrations/' + file)).map((sql) => db.prepare(sql))
+  await db.batch(await migration('0001_billing_baseline.sql'))
+  await db
+    .prepare(
+      `INSERT INTO billing_plan_version
+    (plan_id,plan_version,product,owner_kind,name,currency,monthly_price_minor,yearly_price_minor,monthly_credits)
+    VALUES ('work-personal-pro',1,'WORK','USER','pro','CNY',1,2,3),
+           ('work-team-growth',1,'WORK','TENANT','growth','CNY',1,2,3),
+           ('work-personal-sync',1,'WORK','USER','sync','CNY',100,200,300)`,
+    )
+    .run()
+  const guard = () =>
+    db
+      .prepare(
+        "SELECT sql FROM sqlite_schema WHERE type='trigger' AND name='billing_plan_version_no_update'",
+      )
+      .first('sql')
+  const before = await guard()
+  assert.ok(before)
+  const upgrade = await migration('0008_plan_tier_and_upgrade.sql')
+  // Even a failure after backfilling must leave the original schema protected.
+  await assert.rejects(
+    db.batch([...upgrade, db.prepare('UPDATE billing_plan_version SET tier_rank=1')]),
+    /versions are immutable/u,
+  )
+  assert.equal(await guard(), before)
+  assert.equal(
+    await db
+      .prepare(
+        "SELECT COUNT(*) FROM pragma_table_info('billing_plan_version') WHERE name='tier_rank'",
+      )
+      .first('COUNT(*)'),
+    0,
+  )
+  await db.batch(upgrade)
+  assert.equal(await guard(), before)
+  const rows = (
+    await db
+      .prepare('SELECT name,monthly_credits,tier_rank FROM billing_plan_version ORDER BY name')
+      .all()
+  ).results
+  assert.deepEqual(rows, [
+    { name: 'growth', monthly_credits: 3, tier_rank: 2 },
+    { name: 'pro', monthly_credits: 3, tier_rank: 2 },
+    { name: 'sync', monthly_credits: 300, tier_rank: 1 },
+  ])
+  await assert.rejects(
+    db.prepare('UPDATE billing_plan_version SET tier_rank=1').run(),
+    /versions are immutable/u,
+  )
+})
+
 test('A01 single baseline cold start, repeat initialization and exact order snapshots', async (t) => {
   for (const existing of [false, true]) {
     await t.test(existing ? 'pre-seeded baseline' : 'fresh D1', async (context) => {
@@ -123,6 +183,7 @@ test('A01 single baseline cold start, repeat initialization and exact order snap
         const [quote] = data.items
         assert.equal(quote.planId, planId)
         assert.equal(quote.planVersion, 1)
+        assert.equal(quote.tierRank, 1)
         assert.equal(quote.ownerKind, kind)
         assert.equal(quote.currency, 'CNY')
         assert.equal(quote.monthlyCredits, credits)
@@ -172,6 +233,21 @@ test('A01 single baseline cold start, repeat initialization and exact order snap
       await assert.rejects(
         db
           .prepare('UPDATE billing_plan_version SET monthly_credits = 1 WHERE plan_id = ?')
+          .bind(personal)
+          .run(),
+        /versions are immutable/u,
+      )
+      await assert.rejects(
+        db
+          .prepare(
+            "INSERT INTO billing_plan_version (plan_id,plan_version,product,owner_kind,name,currency,monthly_price_minor,yearly_price_minor,monthly_credits,tier_rank) VALUES ('invalid-tier',1,'WORK','USER','invalid','CNY',1,10,1,0)",
+          )
+          .run(),
+        /CHECK constraint failed/u,
+      )
+      await assert.rejects(
+        db
+          .prepare('UPDATE billing_plan_version SET tier_rank=2 WHERE plan_id=?')
           .bind(personal)
           .run(),
         /versions are immutable/u,

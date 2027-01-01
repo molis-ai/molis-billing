@@ -24,6 +24,18 @@ impl Write<'_> {
             ..Delta::default()
         };
         if period.status == "EXPIRED" {
+            let upgraded = prepare(
+                self.db,
+                "SELECT 1 AS hit FROM billing_credit_ledger WHERE credit_period_id=?
+                 AND kind='EXPIRE' AND reference_id IS NOT NULL",
+                &[period.id.as_str().into()],
+            )?
+            .first::<i32>(Some("hit"))
+            .await
+            .map_err(|_| ApiError::BILLING_UNAVAILABLE)?;
+            if upgraded.is_some() {
+                return Err(INSUFFICIENT);
+            }
             let available = prepare(
                 self.db,
                 include_str!("../sql/consume_expired.sql"),
@@ -61,7 +73,9 @@ impl Write<'_> {
         if period.id != row.credit_period_id {
             return Err(ApiError::BILLING_UNAVAILABLE);
         }
-        if segment.occurred_at >= period.expires_at {
+        // An upgrade closes the old balance immediately. Delayed work can draw
+        // only on its own reservation, even when reported after the cutover.
+        if row.upgraded == 0 && segment.occurred_at >= period.expires_at {
             if row.expires_at < period.expires_at {
                 return Err(INSUFFICIENT);
             }
