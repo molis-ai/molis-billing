@@ -34,6 +34,7 @@ use super::{
 pub(super) struct Write<'a> {
     pub(super) db: &'a D1Database,
     pub(super) usage: &'a Usage,
+    membership_id: Option<String>,
     pub(super) events: RequestEvents<'a>,
     pub(super) idempotency_key: &'a str,
     pub(super) now: i64,
@@ -50,7 +51,8 @@ pub(in crate::credit) async fn handle(
     let idempotency_key = idempotency::header(&request)?;
 
     let body: Value = read_json(&mut request).await?.ok_or(INVALID)?;
-    let make = |usage| Write {
+    let make = |usage, membership_id| Write {
+        membership_id,
         db: &db,
         usage,
         idempotency_key: &idempotency_key,
@@ -69,8 +71,8 @@ pub(in crate::credit) async fn handle(
             if expires_at <= input.usage.occurred_at || expires_at > MAX_INTEGER {
                 return Err(INVALID);
             }
-            authorize_new_team_usage(context, &input.usage).await?;
-            make(&input.usage)
+            let membership = authorize_new_team_usage(context, &input.usage).await?;
+            make(&input.usage, membership)
                 .run(Operation::Hold(&input), &body, None)
                 .await
         }
@@ -78,8 +80,8 @@ pub(in crate::credit) async fn handle(
             let input: ConsumeRequest = parse(&body)?;
             input.usage.validate(now)?;
             check_amount(input.amount)?;
-            authorize_new_team_usage(context, &input.usage).await?;
-            make(&input.usage)
+            let membership = authorize_new_team_usage(context, &input.usage).await?;
+            make(&input.usage, membership)
                 .run(Operation::Consume(&input), &body, None)
                 .await
         }
@@ -87,7 +89,7 @@ pub(in crate::credit) async fn handle(
             if body.get("mode").is_some() {
                 let input: CapRequest = parse(&body)?;
                 input.usage.validate(now)?;
-                let write = make(&input.usage);
+                let write = make(&input.usage, None);
                 let events = write.events;
                 write
                     .settle_cap_to_hold(id, &input, &body)
@@ -98,43 +100,51 @@ pub(in crate::credit) async fn handle(
             } else {
                 let input: SettleRequest = parse(&body)?;
                 input.usage.validate(now)?;
-                make(&input.usage).settle(id, &input.segments, &body).await
+                make(&input.usage, None)
+                    .settle(id, &input.segments, &body)
+                    .await
             }
         }
         Route::RenewHold(id) => {
             let usage: Usage = parse(&body)?;
             usage.validate(now)?;
             let sequence = renew::parse_sequence(&usage.reference_id, &idempotency_key)?;
-            make(&usage)
+            make(&usage, None)
                 .run(Operation::Renew(id, sequence), &body, None)
                 .await
         }
         Route::ReleaseHold(id) => {
             let usage: Usage = parse(&body)?;
             usage.validate(now)?;
-            make(&usage).run(Operation::Release(id), &body, None).await
+            make(&usage, None)
+                .run(Operation::Release(id), &body, None)
+                .await
         }
         Route::AdjustRefund => {
             let input: AdjustRequest = parse(&body)?;
             input.usage.validate(now)?;
             input.validate()?;
-            make(&input.usage).adjust_refund(&input, &body).await
+            make(&input.usage, None).adjust_refund(&input, &body).await
         }
         _ => Err(ApiError::NOT_FOUND),
     }
 }
 
-async fn authorize_new_team_usage(context: &RequestContext<'_>, usage: &Usage) -> ApiResult<()> {
+async fn authorize_new_team_usage(
+    context: &RequestContext<'_>,
+    usage: &Usage,
+) -> ApiResult<Option<String>> {
     if usage.owner.kind == OwnerKind::Tenant {
-        require_active_tenant_member(
+        return require_active_tenant_member(
             context.env,
             &usage.owner.id,
             &usage.actor_user_id,
             context.request_id,
         )
-        .await?;
+        .await
+        .map(Some);
     }
-    Ok(())
+    Ok(None)
 }
 
 fn parse<T: serde::de::DeserializeOwned>(body: &Value) -> ApiResult<T> {
@@ -253,8 +263,17 @@ impl Write<'_> {
             None
         };
         let scope = self.usage.scope();
-        let requires_seat = scope.owner.kind == OwnerKind::Tenant
-            && matches!(operation, Operation::Hold(_) | Operation::Consume(_));
+        let membership = if scope.owner.kind == OwnerKind::Tenant
+            && matches!(operation, Operation::Hold(_) | Operation::Consume(_))
+        {
+            Some(
+                self.membership_id
+                    .as_deref()
+                    .ok_or(ApiError::SEAT_REQUIRED)?,
+            )
+        } else {
+            None
+        };
         for _ in 0..4 {
             let hold_id = match operation {
                 Operation::Settle(id, _) | Operation::Release(id) | Operation::Renew(id, _) => {
@@ -315,12 +334,13 @@ impl Write<'_> {
                     hold_read,
                     held_period_read,
                     periods::read_period(self.db, &scope, at)?,
-                    if requires_seat {
+                    if let Some(membership_id) = membership {
                         seat_probe(
                             self.db,
                             scope.product,
                             &scope.owner.id,
                             &self.usage.actor_user_id,
+                            membership_id,
                         )?
                     } else {
                         self.db.prepare("SELECT 1 AS present")
@@ -361,7 +381,7 @@ impl Write<'_> {
             {
                 return Ok(reply);
             }
-            if requires_seat && storage::first_row::<Value>(&seat)?.is_none() {
+            if membership.is_some() && storage::first_row::<Value>(&seat)?.is_none() {
                 return Err(ApiError::SEAT_REQUIRED);
             }
             let held_period: Option<CreditPeriod> = storage::first_row(&held_period)?;
@@ -473,7 +493,7 @@ impl Write<'_> {
                 created_at: self.now,
             };
             let mut batch = mutation.statements;
-            if requires_seat {
+            if let Some(membership_id) = membership {
                 batch.insert(
                     0,
                     seat_guard(
@@ -481,6 +501,7 @@ impl Write<'_> {
                         scope.product,
                         &scope.owner.id,
                         &self.usage.actor_user_id,
+                        membership_id,
                     )?,
                 );
             }

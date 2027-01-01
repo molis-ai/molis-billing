@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::policy::{self, Capability, Grant, Role};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use subtle::ConstantTimeEq;
 use wasm_bindgen::{JsValue, prelude::wasm_bindgen};
 use worker::{Env, Request};
@@ -306,13 +306,9 @@ pub(crate) async fn require_active_tenant_member(
     tenant_id: &str,
     actor: &str,
     request_id: &str,
-) -> ApiResult<()> {
-    let members = active_tenant_members(env, tenant_id, &[actor], request_id).await?;
-    if members.contains(actor) {
-        Ok(())
-    } else {
-        Err(ApiError::NOT_FOUND)
-    }
+) -> ApiResult<String> {
+    let mut members = active_tenant_members(env, tenant_id, &[actor], request_id).await?;
+    members.remove(actor).ok_or(ApiError::NOT_FOUND)
 }
 
 /// Verifies only the submitted IDs and rejects an assertion for a disabled tenant.
@@ -321,7 +317,7 @@ pub(crate) async fn active_tenant_members(
     tenant_id: &str,
     user_ids: &[&str],
     request_id: &str,
-) -> ApiResult<HashSet<String>> {
+) -> ApiResult<HashMap<String, String>> {
     let data = call_auth(
         env,
         VERIFY_MEMBERS,
@@ -330,35 +326,46 @@ pub(crate) async fn active_tenant_members(
         request_id,
     )
     .await?;
-    let verified: VerifiedMembers =
-        serde_json::from_value(data).map_err(|_| ApiError::AUTH_UNAVAILABLE)?;
-    if verified.tenant_id != tenant_id {
-        return Err(ApiError::AUTH_UNAVAILABLE);
+    const INVALID: ApiError = ApiError::AUTH_UNAVAILABLE;
+    let roster = data.as_object().ok_or(INVALID)?;
+    if roster.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "tenantId" | "tenantStatus" | "activeMembers" | "nextCursor"
+        )
+    }) || data["tenantId"].as_str() != Some(tenant_id)
+        || !data["nextCursor"].is_null()
+    {
+        return Err(INVALID);
     }
-    if verified.tenant_status == TenantStatus::Disabled {
-        return Err(ApiError::TENANT_DISABLED);
+    let status = data["tenantStatus"].as_str().ok_or(INVALID)?;
+    if !matches!(status, "ACTIVE" | "DISABLED") {
+        return Err(INVALID);
     }
-    let mut members = HashSet::new();
-    for member in verified.active_members {
-        if !user_ids.contains(&member.user_id.as_str()) || !members.insert(member.user_id) {
-            return Err(ApiError::AUTH_UNAVAILABLE);
+    let rows = data["activeMembers"].as_array().ok_or(INVALID)?;
+    let mut members = HashMap::new();
+    let mut generations = HashSet::new();
+    for item in rows {
+        // Serde also accepts positional arrays for structs. Only named fields prove a roster row.
+        let row = item.as_object().ok_or(INVALID)?;
+        let user_id = item["userId"].as_str().ok_or(INVALID)?;
+        let membership_id = item["membershipId"].as_str().ok_or(INVALID)?;
+        if row.len() != 3
+            || !matches!(item["role"].as_str(), Some("OWNER" | "ADMIN" | "MEMBER"))
+            || !user_ids.contains(&user_id)
+            || !valid_id(membership_id)
+            || !generations.insert(membership_id)
+            || members
+                .insert(user_id.to_owned(), membership_id.to_owned())
+                .is_some()
+        {
+            return Err(INVALID);
         }
     }
+    if status == "DISABLED" {
+        return Err(ApiError::TENANT_DISABLED);
+    }
     Ok(members)
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct VerifiedMembers {
-    tenant_id: String,
-    tenant_status: TenantStatus,
-    active_members: Vec<VerifiedMember>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct VerifiedMember {
-    user_id: String,
 }
 
 fn bearer(request: &Request) -> ApiResult<String> {
@@ -448,6 +455,21 @@ async fn call_auth_request(
     result?.1
 }
 
+fn valid_auth_success(path: &str, result: &Value) -> bool {
+    if !result["data"].is_object() || !result["error"].is_null() {
+        return false;
+    }
+    // A partial roster can turn an omitted member into a permanent seat revocation.
+    path != VERIFY_MEMBERS
+        || result.as_object().is_some_and(|fields| {
+            fields.iter().all(|(key, value)| match key.as_str() {
+                "data" | "error" => true,
+                "nextCursor" => value.is_null(),
+                _ => false,
+            })
+        })
+}
+
 async fn fetch_auth(
     env: &Env,
     path: &str,
@@ -465,7 +487,9 @@ async fn fetch_auth(
         (304, None) if path == policy::POLICY_PATH && response.etag.as_deref() == Some(etag) => {
             Ok(Value::Null)
         }
-        (200, None) if response.result["data"].is_object() => Ok(response.result["data"].take()),
+        (200, None) if valid_auth_success(path, &response.result) => {
+            Ok(response.result["data"].take())
+        }
         (401, Some("UNAUTHENTICATED")) => Err(ApiError::UNAUTHENTICATED),
         (401, Some("SESSION_EXPIRED" | "SESSION_REVOKED")) => Err(ApiError::SESSION_EXPIRED),
         (403, Some("TENANT_DISABLED")) => Err(ApiError::TENANT_DISABLED),

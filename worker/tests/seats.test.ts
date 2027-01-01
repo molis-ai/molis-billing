@@ -77,6 +77,12 @@ test('private seats enforce plan capacity, visibility, reconciliation, and publi
     'member-f',
   ])
   let disabled = false
+  const generations = new Map<string, string>()
+  let malformed = false
+  let nextCursor: string | null | undefined
+  let envelope: object = {}
+  let rosterOverride: object = {}
+  let promoted = false
   let memberCalls = 0
   const productScopes: string[] = []
   const runtime = startLocalRuntime({
@@ -89,16 +95,26 @@ test('private seats enforce plan capacity, visibility, reconciliation, and publi
       if (path.endsWith('/members/verify')) {
         memberCalls++
         return Response.json({
+          ...envelope,
           data: {
             tenantId: body.tenantId,
             tenantStatus,
+            nextCursor,
             activeMembers: body.userIds
-              .filter((id: string) => members.has(id))
+              .filter((id: string) => members.has(id) && !(nextCursor && id === 'member-c'))
               .map((userId: string) => ({
                 userId,
-                membershipId: 'membership-' + userId,
-                role: userId === 'owner' ? 'OWNER' : 'MEMBER',
+                membershipId: malformed
+                  ? undefined
+                  : (generations.get(userId) ?? 'membership-' + userId),
+                role:
+                  userId === 'owner'
+                    ? 'OWNER'
+                    : promoted && userId === 'member-c'
+                      ? 'ADMIN'
+                      : 'MEMBER',
               })),
+            ...rosterOverride,
           },
         })
       }
@@ -258,6 +274,146 @@ test('private seats enforce plan capacity, visibility, reconciliation, and publi
   assert.match(String(rejected.reason), /SEAT_LIMIT_REACHED/)
   assert.equal((await call('/seats', 200)).usedSeats, 5)
   assert.equal(await assign('member-f', 409), 'SEAT_LIMIT_REACHED')
+  const seatCount = async () => (await call('/seats', 200)).usedSeats
+  promoted = true
+  assert.equal(await seatCount(), 5)
+  assert.equal((await entitlement('member-c')).seatAssigned, true)
+  malformed = true
+  assert.equal(await call('/seats', 503), 'AUTH_UNAVAILABLE')
+  malformed = false
+  nextCursor = 'more'
+  assert.equal(await call('/seats', 503), 'AUTH_UNAVAILABLE')
+  nextCursor = null
+  assert.equal(await seatCount(), 5)
+  nextCursor = undefined
+  const tuple = ['member-b', 'bad-generation', 'MEMBER']
+  const row = { userId: 'member-b', membershipId: 'bad-generation', role: 'MEMBER' }
+  const ownerRow = { userId: 'owner', membershipId: 'membership-owner', role: 'OWNER' }
+  for (const [name, response] of Object.entries({
+    tupleOnly: { activeMembers: [tuple] },
+    missingUsersWithTuple: { activeMembers: [ownerRow, tuple] },
+    nullRow: { activeMembers: [null] },
+    booleanRow: { activeMembers: [true] },
+    numberRow: { activeMembers: [1] },
+    stringRow: { activeMembers: ['member-b'] },
+    missingKey: { activeMembers: [{ userId: row.userId, membershipId: row.membershipId }] },
+    extraKey: { activeMembers: [{ ...row, extra: true }] },
+    invalidRole: { activeMembers: [{ ...row, role: 'PERSONAL' }] },
+    invalidId: { activeMembers: [{ ...row, membershipId: 42 }] },
+    invalidUser: { activeMembers: [{ ...row, userId: null }] },
+    invalidList: { activeMembers: {} },
+    unknownField: { more: true },
+    invalidStatus: { tenantStatus: 'UNKNOWN' },
+  })) {
+    await t.test('rejects malformed roster ' + name, async () => {
+      rosterOverride = response
+      try {
+        assert.equal(await call('/seats', 503), 'AUTH_UNAVAILABLE')
+      } finally {
+        rosterOverride = {}
+      }
+      assert.equal(await seatCount(), 5)
+    })
+  }
+  await t.test('rejects duplicate membership across 200 and 1 seats', async () => {
+    // Place 196 newer seats before the five existing seats in the roster.
+    await db
+      .prepare(
+        `WITH RECURSIVE extra(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM extra WHERE n<196)
+       INSERT INTO billing_team_seat(id,product,tenant_id,user_id,status,assigned_by,assigned_at,membership_id)
+       SELECT 'extra-'||n,'WORK',?,'extra-'||n,'ACTIVE','owner',?,'membership-extra-'||n FROM extra`,
+      )
+      .bind(tenant, now + 1)
+      .run()
+    for (let i = 1; i <= 196; i++) members.add('extra-' + i)
+    const last = await db
+      .prepare(
+        "SELECT user_id FROM billing_team_seat WHERE status='ACTIVE' AND tenant_id=? ORDER BY assigned_at,id LIMIT 1",
+      )
+      .bind(tenant)
+      .first<string>('user_id')
+    assert.ok(last)
+    generations.set(last, 'membership-extra-1')
+    const before = memberCalls
+    try {
+      assert.equal(await call('/seats', 503), 'AUTH_UNAVAILABLE')
+      assert.equal(memberCalls - before, 2)
+      assert.equal(
+        await db
+          .prepare("SELECT COUNT(*) FROM billing_team_seat WHERE status='ACTIVE' AND tenant_id=?")
+          .bind(tenant)
+          .first('COUNT(*)'),
+        201,
+      )
+    } finally {
+      generations.delete(last)
+      for (let i = 1; i <= 196; i++) members.delete('extra-' + i)
+      await db
+        .prepare("DELETE FROM billing_team_seat WHERE tenant_id=? AND id LIKE 'extra-%'")
+        .bind(tenant)
+        .run()
+    }
+  })
+  for (const field of [{ nextCursor: 'more' }, { error: { message: 'incomplete' } }]) {
+    await t.test('rejects roster envelope with ' + Object.keys(field)[0], async () => {
+      envelope = field
+      members.delete('member-c')
+      try {
+        assert.equal(await call('/seats', 503), 'AUTH_UNAVAILABLE')
+      } finally {
+        members.add('member-c')
+        envelope = {}
+      }
+    })
+  }
+  assert.equal(
+    await db
+      .prepare("SELECT COUNT(*) AS n FROM billing_team_seat WHERE revoked_reason='MEMBER_LEFT'")
+      .first<number>('n'),
+    0,
+  )
+  assert.equal(
+    await db
+      .prepare("SELECT COUNT(*) AS n FROM billing_audit WHERE operation='billing.seat.reconcile'")
+      .first<number>('n'),
+    0,
+  )
+
+  for (const reconcileDuringAbsence of [false, true]) {
+    members.delete('member-c')
+    if (reconcileDuringAbsence) assert.equal(await seatCount(), 4)
+    members.add('member-c')
+    const generation = 'rejoined-' + reconcileDuringAbsence
+    generations.set('member-c', generation)
+    const access = await entitlement('member-c')
+    assert.equal(access.seatAssigned, false)
+    assert.equal(access.mySeatAssigned, false)
+    assert.equal(access.entitlements, null)
+    assert.equal(await seatCount(), 4)
+    const fresh = await assign('member-c', 201)
+    assert.equal(await seatCount(), 5)
+    assert.equal((await entitlement('member-c')).seatAssigned, true)
+    assert.equal(
+      await db
+        .prepare('SELECT membership_id FROM billing_team_seat WHERE id=?')
+        .bind(fresh.seatId)
+        .first('membership_id'),
+      generation,
+    )
+  }
+  await db
+    .prepare(
+      "UPDATE billing_team_seat SET membership_id=NULL WHERE user_id='member-c' AND status='ACTIVE'",
+    )
+    .run()
+  assert.equal((await entitlement('member-c')).seatAssigned, false)
+  assert.equal(await seatCount(), 4)
+  const replacement = await assign('member-c', 201)
+  assert.equal(await seatCount(), 5)
+  const reconciliations = await db
+    .prepare("SELECT COUNT(*) AS n FROM billing_audit WHERE operation='billing.seat.reconcile'")
+    .first<number>('n')
+  assert.equal(reconciliations, 3)
   const memberView = await call('/seats', 200, { actor: 'member-a' })
   assert.equal(memberView.usedSeats, 5)
   assert.deepEqual(
@@ -291,6 +447,7 @@ test('private seats enforce plan capacity, visibility, reconciliation, and publi
 
   const revoked = await call('/seats/member-a/revoke', 200, { body: {}, idempotency: 'revoke-a' })
   assert.equal(revoked.revokedReason, 'MANUAL')
+  assert.equal((await entitlement('member-a')).seatAssigned, false)
   assert.equal((await (await check()).json()).data.seatId, null)
   assert.deepEqual(
     await call('/seats/member-a/revoke', 200, { body: {}, idempotency: 'revoke-a' }),
@@ -311,7 +468,7 @@ test('private seats enforce plan capacity, visibility, reconciliation, and publi
     await db
       .prepare("SELECT COUNT(*) AS n FROM billing_audit WHERE operation='billing.seat.reconcile'")
       .first('n'),
-    1,
+    reconciliations + 1,
   )
 
   for (const [actor, retained] of [
@@ -337,7 +494,8 @@ test('private seats enforce plan capacity, visibility, reconciliation, and publi
   assert.equal(memberCalls, before)
   assert.equal(
     await db
-      .prepare("SELECT status FROM billing_team_seat WHERE user_id='member-c'")
+      .prepare("SELECT status FROM billing_team_seat WHERE user_id='member-c' AND id=?")
+      .bind(replacement.seatId)
       .first('status'),
     'ACTIVE',
   )

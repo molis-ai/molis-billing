@@ -41,6 +41,17 @@ function authFixture() {
       return Response.json({ error: { code: 'SESSION_REVOKED', message: secret } }, { status: 401 })
     const body = await request.json()
     call.body = body
+    if (url.pathname === '/internal/v1/tenants/members/verify') {
+      assert.equal(authorization, null)
+      assert.deepEqual(body.userIds, ['user-1'])
+      return Response.json({
+        data: {
+          tenantId: body.tenantId,
+          tenantStatus: 'ACTIVE',
+          activeMembers: [{ userId: 'user-1', membershipId: 'member-1', role: 'ADMIN' }],
+        },
+      })
+    }
     const { product, owner, sessionScope, allowDisabledTenant } = body
     const disabled =
       authorization === 'Bearer disabled' ||
@@ -347,8 +358,13 @@ test('disabled team history is manager-only and product clients get only their d
       headers: { Authorization: 'Bearer product' },
     })
     assert.equal(response.status, 200)
-    assert.equal(auth.calls.at(-1)?.body?.sessionScope, 'ANY')
-    assert.equal(auth.calls.at(-1)?.body?.scopeId, 'subscription-management')
+    const subject = auth.calls.at(path === '/entitlements/check' ? -2 : -1)
+    if (path === '/entitlements/check') {
+      assert.equal(auth.calls.at(-1)?.path, '/internal/v1/tenants/members/verify')
+    }
+    assert.equal(subject?.path, '/internal/v1/subjects/verify')
+    assert.equal(subject?.body?.sessionScope, 'ANY')
+    assert.equal(subject?.body?.scopeId, 'subscription-management')
     await response.body?.cancel()
   }
   for (const [path, method] of [
@@ -361,7 +377,12 @@ test('disabled team history is manager-only and product clients get only their d
       headers: { Authorization: 'Bearer product' },
     })
     assert.equal(response.status, 200)
-    assert.equal(auth.calls.at(-1)?.body?.sessionScope, 'ANY')
+    const subject = auth.calls.at(path === '/entitlements/check' ? -2 : -1)
+    if (path === '/entitlements/check') {
+      assert.equal(auth.calls.at(-1)?.path, '/internal/v1/tenants/members/verify')
+    }
+    assert.equal(subject?.path, '/internal/v1/subjects/verify')
+    assert.equal(subject?.body?.sessionScope, 'ANY')
     await response.body?.cancel()
     await assertError(await caller.fetch(url, { method }), 401, 'UNAUTHENTICATED')
   }
