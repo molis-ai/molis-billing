@@ -187,6 +187,8 @@ test('readiness requires the plan tier column even with an empty catalog', (t) =
   assert.throws(() => db.prepare(readiness).get(), /no such column: tier_rank/)
   db.exec(readFileSync(new URL('0008_plan_tier_and_upgrade.sql', migrations), 'utf8'))
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM billing_plan').get()?.n, 0)
+  assert.equal(db.prepare(readiness).get()?.ok, 0)
+  db.exec(readFileSync(new URL('0010_cloud_lifecycle.sql', migrations), 'utf8'))
   assert.equal(db.prepare(readiness).get()?.ok, 1)
 })
 

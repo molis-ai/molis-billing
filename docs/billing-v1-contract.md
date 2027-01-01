@@ -43,7 +43,7 @@ Billing 使用 `AUTH` 绑定分别连接 `molis-auth-test`、`molis-auth-product
 
 - 订单、流水和授权的审计列表使用 `limit` 和 `cursor`。默认 20，允许 1–100，按 `created_at DESC, id DESC` 稳定排序。读取 `limit+1` 条以生成下一页位置，下一页在已过滤范围内使用 `(created_at,id) < (?,?)`。客户端原样带回服务端返回的 cursor。
 - 目录返回 `data: {items}`，每项为 `{planId, planVersion, tierRank, product, ownerKind, name, currency, monthlyPriceMinor, yearlyPriceMinor, monthlyCredits, aiRevenueMinor, entitlements}`。只返回相应主体类型在售的当前版本，按 planId 排序。
-- `POST /orders` 请求为 `{planId, interval, billingTimeZone?}`。interval 为 `MONTH` 或 `YEAR`，时区省略时用 Asia/Shanghai。成功是 HTTP 201，响应 data 为 Order。订单详情和续付均使用原订单 ID。支付和退款请求体可省略或为空对象，成功是 HTTP 200，data 为 Order。三个订单写入路由都要求 `Idempotency-Key`。由服务端确定金额、版本、操作者和操作时刻。
+- `POST /orders` 请求为 `{planId, interval, billingTimeZone?, cloudHistoryDisclosureAccepted?}`。仅在购买前已明确告知云空间清理时会一并删除云端历史版本时传布尔值 `true`。此项随订单冻结并参与幂等校验，未传或为 `false` 时保护已有承诺。interval 为 `MONTH` 或 `YEAR`，时区省略时用 Asia/Shanghai。成功是 HTTP 201，响应 data 为 Order。订单详情和续付均使用原订单 ID。支付和退款请求体可省略或为空对象，成功是 HTTP 200，data 为 Order。三个订单写入路由都要求 `Idempotency-Key`。由服务端确定金额、版本、操作者和操作时刻。
 - 同一产品和主体类型内按不可变的套餐版本 `billing_plan_version.tier_rank` 比较档位。目录取在售版本，当前期和已购下期各自取原订单的 (planId, planVersion)，后续发布不改变已购档位。发布时为每个版本明确填写正整数档位。个人同步版、团队标准版为 1，个人专业版、团队进阶版为 2。价格和积分不参与排序。
 - 建单先重放有效幂等回执。校验目标套餐存在且在售后，若存在 `futurePeriod`，新建续费或升档订单均返回 409 `RENEWAL_ALREADY_PURCHASED`，不新增待付款订单。有权限的用户可在生效前自行整单退款，刷新订阅确认下期为空后重新建单。到达生效时刻按当前期判断，退款返回 409 `ORDER_NOT_REFUNDABLE`。
 - 有当前期时，仅相同 planId 且同档可按最新在售版本续费并切换月年，续期从当前期结束时起算。目标 tierRank 更高时按目标周期全价建单，同一 planId 的新版也适用，平级换套餐、直接或预约降档均返回 409 `PLAN_DOWNGRADE_FORBIDDEN`。所有服务期结束后可重新选档。201 只表示建单成功。确认和回调按订单购买版本与付款当期版本重新核对档位。旧低档待付单不得排为下期，建单后出现另一当期时返回 409 VERSION_CONFLICT。若建单与当期开始同毫秒，且当期或待付单涉及升档，则核实当期付款先于建单，避免把并发升档误作续费或终止建单时尚未出现的权益。普通同档首购和续费保留已冻结的报价。
@@ -98,7 +98,7 @@ Billing 使用 `AUTH` 绑定分别连接 `molis-auth-test`、`molis-auth-product
 
 分配前核实 Auth 的活跃团队与目标成员。D1 提交时按生效服务期的冻结版本核对席位容量，并拒绝重复占用。错误包括 `SUBSCRIPTION_REQUIRED`、`SEAT_ALREADY_ASSIGNED`、`SEAT_LIMIT_REACHED`。Billing 按最多 200 个用户一组向 Auth 核对活跃席位，发现离队后原子回收并写入审计。Billing 存储用户标识，成员姓名和邮箱由 Auth 控制台读取。Auth 与 Billing 使用独立 D1，跨服务权限读取与本地提交之间存在时间窗口。
 
-迁移 `0003_billing_entitlements_and_seats.sql` 为历史套餐版本填充同步关闭与无席位上限的默认值。发布前应确认有无仍在使用旧团队版本的客户。旧版本保留账单和在途预扣，但无法新增席位或新做团队 Credit 消耗。若需继续使用，须为相同套餐发布含席位的新版本，并在新版本服务期生效后分配席位。已有席位分配记录会跨续费保留，容量下降时阻止新增分配，管理员可回收存量席位。
+迁移 `0003_billing_entitlements_and_seats.sql` 为历史套餐版本填充同步关闭与无席位上限的默认值。发布前应确认有无仍在使用旧团队版本的客户。旧版本保留账单和在途预扣，但无法新增席位或新做团队 Credit 消耗。若需继续使用，须为相同套餐发布含席位的新版本，并在新版本服务期生效后分配席位。普通续费保留原分配。服务期全部结束后重新开通时，若原已分配数超过新上限，购买前须告知会清空全部旧席位。服务期生效的同一事务将原分配归档到 `billing_seat_capacity_reset`，并从零开始分配。归档保留原席位标识、可核实的成员身份及重置订单，不触发离队操作。待付款、付款失败、过期、重复通知或未超限均不重置。
 
 先确认前一批 Auth 私有成员核对接口已在目标环境可用，再执行 Billing 迁移和部署，最后更新 Auth 控制台。Billing 先上线可服务原控制台的账务接口。控制台新增资源字段依赖 Billing 版本升级。
 
@@ -230,3 +230,13 @@ Billing 每页都向 Auth 复核会话和平台 `AUDIT_READ`。Auth 授权端须
 Work 通过服务绑定调用 `GET /internal/v1/work/seat?product=WORK&ownerKind=TENANT&ownerId=<tenant>`。请求携带有效团队成员的 Bearer、内部通道凭据、调用人 `X-Molis-Work-Subject` 和要核验的单一成员 `X-Molis-Seat-Subject`。调用人必须与 Auth 核验的用户一致。公开入口不开放该路由。
 
 响应只包含 `product`、`ownerKind`、`ownerId`、`userId` 和当前分配标识 `seatId`。没有有效席位时标识为 `null`。调用失败与明确无席位分别处理。Work 只在服务端比较分配标识，避免旧授权在撤席再分配后自动恢复。普通席位列表继续执行原有的本人可见策略。
+
+
+### Work 云空间保留与清理
+
+Work 服务使用 `BillingInternal` 和 `X-Molis-Internal-Secret` 请求 `POST /internal/v1/subscriptions/lifecycle`。此路由不向公众开放。请求体为 `{product:"WORK", owner:{kind:"USER"|"TENANT",id}, action, expectedEndedAt?, claimId?}`，时间均为 UTC 毫秒。
+
+- `CHECK` 返回 `data` 中的主体、服务端 `now`、当前期 `active`、已购未来期 `hasFuture`、已付款的服务截止 `paidThroughAt`，以及全部服务期结束后的 `endedAt`。已退款的未来期不计入。无已购服务时截止与清理时间为空，不能清理。
+- 最近已生效订单的 `cleanupDisclosed` 记录购买时披露结果，`historyRetentionDays` 为冻结版本的十进制字符串。所有未披露且承诺超过 90 天的旧服务期均按各自结束时间加原承诺计算，取最晚值 `protectedUntil`。清理下限 `cleanupAt` 取该时点与全部服务结束后 90 天的较晚者。Work 还须核实本地已承诺的历史期限与依赖，权益不明或查询失败时暂停清理。
+- `CLAIM` 需要 `expectedEndedAt` 和每次任务唯一的 `claimId`。到达清理下限且服务结束代次相同、无有效服务或未来期、无仍可付款的订单，才会取得最长 60 秒的排他权，返回 `claimId` 和 `claimUntil`。同一任务重试不延长现有租期。条件变化返回 409 `VERSION_CONFLICT`。清理期间暂缓新订单创建，现有有效待付订单优先。
+- Work 在执行本地原子清理时须再次校验主体、代次、任务标识和截止时间，保留时间余量，过时即放弃。完成或放弃后用 `RELEASE` 和相同主体、任务标识幂等释放。失联的租约到期后自动失效。

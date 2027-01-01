@@ -31,4 +31,10 @@ SELECT
     'billing_ai_procurement_refund_limit_update', 'billing_ai_procurement_refund_limit_insert',
     'billing_ai_procurement_refund_guard_update', 'billing_ai_procurement_refund_guard_insert',
     'billing_ai_procurement_billed_units_no_increase'
+  )) AND (SELECT COUNT(*) = 2 FROM sqlite_schema WHERE type='table' AND name IN (
+    'billing_cloud_cleanup_claim', 'billing_seat_capacity_reset'
+  )) AND (SELECT COUNT(*) = 5 FROM sqlite_schema WHERE type='trigger' AND name IN (
+    'billing_cloud_checkout_guard', 'billing_seat_reset_identity_guard',
+    'billing_cloud_history_terms_immutable', 'billing_cloud_activation_guard',
+    'billing_seat_capacity_reset_on_activation'
   )) AS ok

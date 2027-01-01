@@ -36,6 +36,7 @@ pub(crate) enum Route<'a> {
     Readiness,
     Catalog,
     Subscription,
+    Lifecycle,
     ListOrders,
     GetOrder(&'a str),
     CreateOrder,
@@ -128,6 +129,7 @@ impl Route<'_> {
             Self::Readiness => "/api/v1/readiness",
             Self::Catalog => "/api/v1/catalog/plans",
             Self::Subscription => "/api/v1/subscriptions",
+            Self::Lifecycle => "/internal/v1/subscriptions/lifecycle",
             Self::ListOrders | Self::CreateOrder => "/api/v1/orders",
             Self::GetOrder(_) => "/api/v1/orders/{id}",
             #[cfg(feature = "mock-payment")]
@@ -175,6 +177,7 @@ fn route(method: Method, path: &str) -> Route<'_> {
         (Method::Get, ["", "api", "v1", "readiness"]) => Route::Readiness,
         (Method::Get, ["", "api", "v1", "catalog", "plans"]) => Route::Catalog,
         (Method::Get, ["", "api", "v1", "subscriptions"]) => Route::Subscription,
+        (Method::Post, ["", "internal", "v1", "subscriptions", "lifecycle"]) => Route::Lifecycle,
         (Method::Get, ["", "api", "v1", "orders"]) => Route::ListOrders,
         (Method::Get, ["", "api", "v1", "orders", id]) if valid_id(id) => Route::GetOrder(id),
         (Method::Post, ["", "api", "v1", "orders"]) => Route::CreateOrder,
@@ -366,6 +369,7 @@ async fn dispatch(
             let db = context.db()?;
             webhook(Orders::new(&db, &context), provider, request, &context).await
         }
+        Route::Lifecycle => crate::orders::lifecycle::handle(request, &context).await,
         Route::PlatformAudit => audit::handle(&request, &context).await,
         Route::CreateHold
         | Route::RenewHold(_)
