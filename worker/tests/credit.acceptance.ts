@@ -766,7 +766,7 @@ async function upgradeStatements() {
   return statements.map(([, count, sql]) => ({ count: Number(count), sql }))
 }
 
-for (const [interval, used, reserved, replacement, submit] of [
+for (const [interval, usedParts, reservedParts, replacement, submit] of [
   ['MONTH', 0, 0, 'MONTH'],
   ['MONTH', 20, 0, 'MONTH'],
   ['MONTH', 50, 0, 'MONTH'],
@@ -776,15 +776,25 @@ for (const [interval, used, reserved, replacement, submit] of [
   ['YEAR', 20, 10, 'MONTH', 180999],
   ['YEAR', 20, 10, 'MONTH', 181000],
 ] as const) {
+  // Flash: one miss and one output cost 10 micro-CNY, or 11,500 units.
+  // Keep the 4/10 debit and 6/10 expiry proportions of the original upgrade case.
+  const scale = submit ? 2875 : 1
+  const used = usedParts * scale
+  const reserved = reservedParts * scale
+  const allowance = 50 * scale
   test(`upgrade domain ${interval} to ${replacement} used=${used} reserved=${reserved}${submit ? ' CAP at ' + submit : ''}`, async (t) => {
     const { db, call, rows, balance } = await testFixture(t)
     const paidAt = first + 10_000
     const refresh = next + 10_000
     const end = replacement === 'YEAR' ? Date.UTC(2028, 0, 31, 14, 0, 10) : refresh
     await db.batch([
-      db.prepare(`INSERT INTO billing_plan_version
+      db
+        .prepare(
+          `INSERT INTO billing_plan_version
       (plan_id,plan_version,product,owner_kind,name,currency,monthly_price_minor,yearly_price_minor,monthly_credits,seat_limit)
-      VALUES ('low',1,'WORK','TENANT','low','CNY',1000,10000,50,5)`),
+      VALUES ('low',1,'WORK','TENANT','low','CNY',1000,10000,?,5)`,
+        )
+        .bind(allowance),
       db.prepare(`INSERT INTO billing_plan(plan_id,product,owner_kind,sale_status,current_version,updated_at)
       VALUES ('low','WORK','TENANT','ON_SALE',1,0)`),
       db.prepare(`INSERT INTO billing_plan_version
@@ -807,7 +817,7 @@ for (const [interval, used, reserved, replacement, submit] of [
       orderId: 'low',
       owner: team,
       planId: 'low',
-      monthlyCredits: 50,
+      monthlyCredits: allowance,
       interval,
       rejectAfterGrant: false,
     }
@@ -839,7 +849,7 @@ for (const [interval, used, reserved, replacement, submit] of [
     const [prior] = await rows(
       "SELECT id,available FROM billing_credit_period WHERE order_id='low'",
     )
-    assert.equal(prior.available, 50 - used - reserved)
+    assert.equal(prior.available, allowance - used - reserved)
     const args = [
       prior.id,
       'work-team-test',
@@ -912,7 +922,7 @@ for (const [interval, used, reserved, replacement, submit] of [
       await rows(
         "SELECT available,consumed,expired FROM billing_credit_period WHERE order_id='low'",
       ),
-      [{ available: 0, consumed: used, expired: 50 - used }],
+      [{ available: 0, consumed: used, expired: allowance - used }],
     )
     const current = (await balance(paidAt)).data
     assert.equal(current.available, 500)
@@ -920,13 +930,16 @@ for (const [interval, used, reserved, replacement, submit] of [
     const capInput = (occurredAt: number) => ({
       ...usage('flight', occurredAt),
       mode: 'CAP_TO_HOLD',
-      requestedUnits: '4',
+      requestedUnits: '11500',
       procurement: {
         attemptId: 'upgrade-flight',
         promptId: 'general.chat',
         provider: 'deepseek',
         model: 'molis/deepseek-flash',
         pricingVersion: 'v2026.12',
+        terminationReason: 'NORMAL_COMPLETE',
+        meteringStatus: 'CONFIRMED',
+        usageEvidence: 'VVVV',
         usageSource: 'OFFICIAL',
         attribution: 'USER',
         estimatedInputTokens: '1',
@@ -934,7 +947,7 @@ for (const [interval, used, reserved, replacement, submit] of [
         inputHitTokens: '0',
         inputMissTokens: '1',
         outputTokens: '1',
-        costMicroCny: '1',
+        costMicroCny: '10',
         holdOverrunMicroCny: '0',
         abortRiskMicroCny: '0',
         occurredAt,
@@ -943,6 +956,24 @@ for (const [interval, used, reserved, replacement, submit] of [
     if (submit) {
       const at = first + submit
       const input = capInput(first + 5000)
+      if (submit === 11000) {
+        const legacy = {
+          ...input,
+          requestedUnits: '4',
+          procurement: {
+            ...input.procurement,
+            attemptId: 'legacy-upgrade',
+            costMicroCny: '1',
+            terminationReason: undefined,
+            meteringStatus: undefined,
+            usageEvidence: undefined,
+          },
+        }
+        const invalid = await call(path + '/settle', at, legacy, 'legacy-upgrade')
+        assert.equal(invalid.status, 400)
+        assert.equal(invalid.error.code, 'INVALID_REQUEST')
+        assert.deepEqual(await rows('SELECT attempt_id FROM billing_ai_procurement'), [])
+      }
       const settle = (key: string) => call(path + '/settle', at, input, key)
       const fresh = () =>
         rows("SELECT * FROM billing_credit_period WHERE order_id='work-team-test'")
@@ -952,8 +983,8 @@ for (const [interval, used, reserved, replacement, submit] of [
       assert.deepEqual(retry, cap)
       assert.deepEqual(await settle('same-attempt'), cap)
       const expired = submit === 181000
-      const billed = expired ? 0 : 4
-      assert.equal(cap.data.hold.expired, 10 - billed)
+      const billed = expired ? 0 : 11500
+      assert.equal(cap.data.hold.expired, reserved - billed)
       assert.equal(cap.data.hold.settled, billed)
       assert.equal(cap.data.hold.released, 0)
       assert.equal(cap.data.settledSegments.length, expired ? 0 : 1)
@@ -962,7 +993,7 @@ for (const [interval, used, reserved, replacement, submit] of [
         assert.equal(cap.data.procurement, null)
       } else {
         assert.equal(cap.data.hold.status, 'CLOSED')
-        assert.equal(cap.data.settledSegments[0].amount, 4)
+        assert.equal(cap.data.settledSegments[0].amount, 11500)
         assert.equal(cap.data.settledSegments[0].occurredAt, first + 5000)
       }
       const release = () => call(path + '/release', at + 1, usage('flight', at + 1), 'release-cap')
@@ -974,7 +1005,14 @@ for (const [interval, used, reserved, replacement, submit] of [
         await rows(
           "SELECT available,reserved,consumed,expired FROM billing_credit_period WHERE order_id='low'",
         ),
-        [{ available: 0, reserved: 0, consumed: 20 + billed, expired: 30 - billed }],
+        [
+          {
+            available: 0,
+            reserved: 0,
+            consumed: used + billed,
+            expired: allowance - used - billed,
+          },
+        ],
       )
       assert.deepEqual(
         await rows(
@@ -982,7 +1020,14 @@ for (const [interval, used, reserved, replacement, submit] of [
         ),
         expired
           ? []
-          : [{ order_id: 'low', reserved_units: 10, billed_units: 4, released_units: 6 }],
+          : [
+              {
+                order_id: 'low',
+                reserved_units: 28750,
+                billed_units: 11500,
+                released_units: 17250,
+              },
+            ],
       )
       assert.deepEqual(
         await rows(
@@ -993,8 +1038,8 @@ for (const [interval, used, reserved, replacement, submit] of [
           : [
               {
                 kind: 'SETTLE',
-                delta_expired: -4,
-                delta_consumed: 4,
+                delta_expired: -11500,
+                delta_consumed: 11500,
                 delta_available: 0,
                 delta_reserved: 0,
               },

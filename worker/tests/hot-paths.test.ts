@@ -246,6 +246,72 @@ test('steady-state requests use one D1 snapshot and one batch per mutation', asy
     segments: [{ occurredAt: now, amount: 2 }],
   })
   await call('team-release', credits + '/holds/' + teamHold.id + '/release', 'POST', teamUsage)
+
+  // Reuse the active team seats and personal period, checking D1 costs on every write.
+  async function reserveFor(identity: typeof usage, referenceId: string) {
+    return call(referenceId, credits + '/holds', 'POST', { ...identity, referenceId, amount: '10' })
+  }
+  const personalConsumed = () =>
+    db
+      .prepare("SELECT SUM(consumed) AS total FROM billing_credit_period WHERE owner_kind='USER'")
+      .first('total')
+  const before = await personalConsumed()
+  for (let i = 0; i < 3; i++) {
+    const referenceId = 'team-abort-' + i
+    const reserved = await reserveFor(teamUsage, referenceId)
+    assert.equal(reserved.abusePolicy, 'NORMAL')
+    await call(
+      'settle-' + referenceId,
+      credits + '/holds/' + reserved.hold.id + '/settle',
+      'POST',
+      {
+        ...teamUsage,
+        referenceId,
+        mode: 'CAP_TO_HOLD',
+        requestedUnits: '0',
+        procurement: {
+          attemptId: referenceId,
+          promptId: 'general.chat',
+          provider: 'deepseek',
+          model: 'molis/deepseek-flash',
+          pricingVersion: 'v2026.12',
+          terminationReason: 'USER_ABORT',
+          usageSource: 'ZERO',
+          meteringStatus: 'PENDING',
+          usageEvidence: 'MMMM',
+          attribution: 'ZERO_COST',
+          estimatedInputTokens: '1',
+          estimatedOutputTokens: '1',
+          inputHitTokens: '0',
+          inputMissTokens: '0',
+          outputTokens: '0',
+          costMicroCny: '0',
+          holdOverrunMicroCny: '0',
+          abortRiskMicroCny: '0',
+        },
+      },
+    )
+  }
+  assert.equal(
+    (await reserveFor(teamUsage, 'limited-member')).abusePolicy,
+    'FORCE_NON_STREAM_AND_CAP_INPUT',
+  )
+  assert.equal(
+    (await reserveFor({ ...teamUsage, actorUserId: 'member-two' }, 'other-member')).abusePolicy,
+    'NORMAL',
+  )
+  assert.equal((await reserveFor(usage, 'personal-scope')).abusePolicy, 'NORMAL')
+  assert.equal(await personalConsumed(), before)
+  assert.deepEqual(
+    (
+      await db
+        .prepare(
+          'SELECT owner_kind, owner_id, actor_user_id, consecutive_aborts FROM billing_abuse_state',
+        )
+        .all()
+    ).results,
+    [{ owner_kind: 'TENANT', owner_id: owner.id, actor_user_id: actor, consecutive_aborts: 3 }],
+  )
   const revoke = '/api/v1/seats/' + actor + '/revoke' + scope
   const revokeKey = 'meter-' + (key + 1)
   await call('team-seat-revoke', revoke, 'POST', {})

@@ -47,6 +47,7 @@ function procurement(
     model: 'molis/deepseek-flash',
     upstreamRequestId: 'upstream-' + attemptId,
     pricingVersion: 'v2026.12',
+    terminationReason: 'NORMAL_COMPLETE',
     usageSource: 'OFFICIAL',
     attribution: 'USER',
     estimatedInputTokens: '90000',
@@ -469,11 +470,14 @@ test('overview computes the 500 yuan sample, annual amortization, statements, re
     referenceId: 'usage-job',
     attemptId: 'attempt-500',
     at: usageAt,
-    holdAmount: '500000000000',
-    requested: '500000000000',
+    holdAmount: '500000000350',
+    requested: '500000000350',
     procurementOverrides: {
       estimatedInputTokens: '90000',
       estimatedOutputTokens: '10000',
+      inputHitTokens: '1',
+      inputMissTokens: '217391304',
+      outputTokens: '0',
       costMicroCny: '434782609',
     },
   })
@@ -485,6 +489,7 @@ test('overview computes the 500 yuan sample, annual amortization, statements, re
     holdAmount: '1',
     requested: '0',
     procurementOverrides: {
+      terminationReason: 'PLATFORM_FAULT',
       usageSource: 'ZERO',
       attribution: 'PLATFORM_FAULT',
       estimatedInputTokens: '0',
@@ -493,7 +498,7 @@ test('overview computes the 500 yuan sample, annual amortization, statements, re
       inputMissTokens: '0',
       outputTokens: '0',
       costMicroCny: '10000000',
-      faultReason: 'UPSTREAM_TIMEOUT',
+      faultReason: 'CONTENT_COMMIT_FAILED',
     },
   })
   const runAt = baseTime + 4 * 86_400_000
@@ -526,8 +531,8 @@ test('overview computes the 500 yuan sample, annual amortization, statements, re
   })
   assert.deepEqual(firstOverview.budgetTokens, {
     estimatedTotalTokens: '100000',
-    actualTotalTokens: '110000',
-    diff: '10000',
+    actualTotalTokens: '217391305',
+    diff: '217291305',
     overBudget: true,
   })
   assert.equal(firstOverview.providers.length, 1)
@@ -559,7 +564,7 @@ test('overview computes the 500 yuan sample, annual amortization, statements, re
         {
           model: 'molis/deepseek-flash',
           callCount: 2,
-          budgetTokenDiff: '10000',
+          budgetTokenDiff: '217291305',
           costMicroCny: '444782609',
         },
       ],
@@ -1066,12 +1071,17 @@ test('admin orders, calls, abuse, refund receipt replay and live revocation work
     referenceId: 'abuse-job',
     attemptId: 'attempt-abuse',
     at: abuseAt,
-    holdAmount: '1000',
-    requested: '1000',
+    holdAmount: '72680000',
+    requested: '72680000',
     procurementOverrides: {
+      terminationReason: 'USER_ABORT',
+      usageSource: 'PARTIAL_OFFICIAL',
+      usageEvidence: 'VVVM',
+      inputMissTokens: '30000',
+      outputTokens: '0',
       estimatedInputTokens: '200000',
       estimatedOutputTokens: '50000',
-      costMicroCny: '1000',
+      costMicroCny: '63200',
       abortRiskMicroCny: '1000000',
     },
   })
@@ -1099,6 +1109,10 @@ test('admin orders, calls, abuse, refund receipt replay and live revocation work
   assert.equal(calls.items.length, 2)
   assert.equal(calls.nextCursor, null)
   assert.equal(calls.items[0].attemptId, 'attempt-abuse')
+  assert.equal(calls.items[0].terminationReason, 'USER_ABORT')
+  assert.equal(calls.items[0].meteringStatus, 'PARTIAL')
+  assert.equal(calls.items[0].usageEvidence, 'VVVM')
+  assert.equal(calls.items[1].meteringStatus, 'CONFIRMED')
   assert.equal(calls.items[1].attemptId, 'attempt-call')
   assert.deepEqual(
     {
@@ -1153,7 +1167,8 @@ test('admin orders, calls, abuse, refund receipt replay and live revocation work
     [`orderId=${firstOrder.id}`, 2],
     ['taskId=task-1', 2],
     ['promptId=general.chat', 2],
-    ['usageSource=OFFICIAL', 2],
+    ['usageSource=OFFICIAL', 1],
+    ['usageSource=PARTIAL_OFFICIAL', 1],
     ['attribution=USER', 2],
     ['attribution=PLATFORM_FAULT', 0],
     ['q=attempt-abuse', 1],
@@ -1178,6 +1193,7 @@ test('admin orders, calls, abuse, refund receipt replay and live revocation work
 
   const callDetail = await adminCall('GET', '/calls/attempt-call', 200, { at: abuseAt })
   assert.equal(callDetail.attemptId, 'attempt-call')
+  assert.equal(callDetail.meteringStatus, 'CONFIRMED')
   assert.equal(callDetail.hold.id, calls.items[1].holdId)
   assert.equal(callDetail.hold.status, 'CLOSED')
   assert.equal(callDetail.hold.settled, '141680000')
@@ -1329,7 +1345,7 @@ test('admin orders, calls, abuse, refund receipt replay and live revocation work
   assert.equal(firstListItem.status, 'PAID')
   assert.equal(firstListItem.refundable, false)
   assert.equal(firstListItem.paymentFeeMinor, '41')
-  assert.equal(firstListItem.costRollup.costMicroCny, '124200')
+  assert.equal(firstListItem.costRollup.costMicroCny, '186400')
   assert.equal(firstListItem.costRollup.callCount, 2)
   assert.equal(renewalListItem.status, 'REFUNDED')
   assert.equal(renewalListItem.refundable, false)
@@ -1363,7 +1379,7 @@ test('admin orders, calls, abuse, refund receipt replay and live revocation work
   assert.equal(detail.subscription.planId, 'work-personal-pro')
   assert.equal(detail.creditPeriods.length, 1)
   assert.equal(detail.creditPeriods[0].granted, '50000000000')
-  assert.equal(detail.creditPeriods[0].consumed, '141681000')
+  assert.equal(detail.creditPeriods[0].consumed, '214360000')
   assert.equal(detail.paymentEvents.length, 1)
   assert.deepEqual(
     {
@@ -1384,10 +1400,10 @@ test('admin orders, calls, abuse, refund receipt replay and live revocation work
     interval: 'MONTH',
     periodRevenueMinor: ['6900'],
   })
-  assert.equal(detail.costRollup.costMicroCny, '124200')
+  assert.equal(detail.costRollup.costMicroCny, '186400')
   assert.equal(detail.costRollup.callCount, 2)
   assert.equal(detail.costRollup.periods.length, 1)
-  assert.equal(detail.costRollup.periods[0].costMicroCny, '124200')
+  assert.equal(detail.costRollup.periods[0].costMicroCny, '186400')
   assert.equal(detail.costRollup.periods[0].callCount, '2')
   assert.deepEqual(detail.adjustments, [])
   assert.equal(detail.refundable, false)

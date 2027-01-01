@@ -17,7 +17,7 @@ use super::super::{
 use super::{
     abuse::{self, AbuseRow, Update as AbuseUpdate, shanghai_day_key},
     holds::{HoldRow, HoldStatus, read_hold},
-    procurement::{Attribution, ProcurementRequest, Record, UsageSource},
+    procurement::{ProcurementRequest, Record},
     runner::Write,
     types::{AuditDetails, INVALID, Usage, update_period},
 };
@@ -352,13 +352,6 @@ impl Write<'_> {
             }
             batch.push(record.prepare(self.db)?);
             let day_key = shanghai_day_key(occurred_at);
-            let platform_fault = input.procurement.attribution == Attribution::PlatformFault;
-            let aborted = input.procurement.abort_risk_micro_cny != Amount::ZERO
-                || (input.procurement.attribution == Attribution::User
-                    && matches!(
-                        input.procurement.usage_source,
-                        UsageSource::FallbackEstimate | UsageSource::PartialOfficial
-                    ));
             if let Some(statements) = abuse::plan_update(
                 self.db,
                 &AbuseUpdate {
@@ -366,9 +359,7 @@ impl Write<'_> {
                     actor_user_id: &self.usage.actor_user_id,
                     existing: abuse_row.as_ref(),
                     day_key: &day_key,
-                    abort_risk: input.procurement.abort_risk_micro_cny,
-                    aborted,
-                    platform_fault,
+                    procurement: &input.procurement,
                     now: self.now,
                 },
             )? {

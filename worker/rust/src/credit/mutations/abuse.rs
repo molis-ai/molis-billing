@@ -3,6 +3,7 @@ use serde_json::json;
 use wasm_bindgen::JsValue;
 use worker::{D1Database, D1PreparedStatement};
 
+use super::procurement::{Attribution, ProcurementRequest, TerminationReason, UsageSource};
 use crate::core::{
     http::{ApiError, ApiResult},
     idempotency::digest,
@@ -92,21 +93,38 @@ pub(super) struct Update<'a> {
     pub(super) actor_user_id: &'a str,
     pub(super) existing: Option<&'a AbuseRow>,
     pub(super) day_key: &'a str,
-    pub(super) abort_risk: Amount,
-    pub(super) aborted: bool,
-    pub(super) platform_fault: bool,
+    pub(super) procurement: &'a ProcurementRequest,
     pub(super) now: i64,
+}
+
+// None preserves the streak, Some(false) resets it and Some(true) counts one abort.
+fn abort_event(
+    reason: TerminationReason,
+    source: UsageSource,
+    attribution: Attribution,
+) -> Option<bool> {
+    if attribution == Attribution::PlatformFault {
+        return None;
+    }
+    match reason {
+        TerminationReason::UserAbort => Some(source != UsageSource::Official),
+        TerminationReason::NormalComplete => Some(false),
+        TerminationReason::UpstreamError
+        | TerminationReason::PlatformFault
+        | TerminationReason::Unknown => None,
+    }
 }
 
 pub(super) fn plan_update(
     db: &D1Database,
     update: &Update<'_>,
 ) -> ApiResult<Option<Vec<D1PreparedStatement>>> {
-    if update.platform_fault {
+    let call = update.procurement;
+    let Some(aborted) = abort_event(call.termination_reason, call.usage_source, call.attribution)
+    else {
         return Ok(None);
-    }
+    };
     let existing = update.existing;
-    let aborted = update.aborted;
     if existing.is_none() && !aborted {
         return Ok(None);
     }
@@ -131,7 +149,7 @@ pub(super) fn plan_update(
         0
     };
     let daily = if aborted {
-        base_daily.apply(update.abort_risk.wide())?
+        base_daily.apply(call.abort_risk_micro_cny.wide())?
     } else {
         base_daily
     };
@@ -285,6 +303,47 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_usage_is_only_an_abort_when_the_user_stopped() {
+        for source in [
+            UsageSource::PartialOfficial,
+            UsageSource::FallbackEstimate,
+            UsageSource::Zero,
+        ] {
+            assert_eq!(
+                abort_event(TerminationReason::NormalComplete, source, Attribution::User),
+                Some(false)
+            );
+            assert_eq!(
+                abort_event(TerminationReason::UserAbort, source, Attribution::User),
+                Some(true)
+            );
+            assert_eq!(
+                abort_event(
+                    TerminationReason::UserAbort,
+                    source,
+                    Attribution::PlatformFault
+                ),
+                None
+            );
+            for reason in [
+                TerminationReason::UpstreamError,
+                TerminationReason::PlatformFault,
+                TerminationReason::Unknown,
+            ] {
+                assert_eq!(abort_event(reason, source, Attribution::User), None);
+            }
+        }
+        assert_eq!(
+            abort_event(
+                TerminationReason::UserAbort,
+                UsageSource::Official,
+                Attribution::User
+            ),
+            Some(false)
+        );
+    }
 
     #[test]
     fn shanghai_day_keys_follow_utc_plus_eight() {

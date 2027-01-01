@@ -128,6 +128,7 @@ function procurement(attemptId: string, at: number, overrides: Record<string, un
     model: 'molis/deepseek-flash',
     upstreamRequestId: 'upstream-' + attemptId,
     pricingVersion: 'v2026.12',
+    terminationReason: 'NORMAL_COMPLETE',
     usageSource: 'OFFICIAL',
     attribution: 'USER',
     estimatedInputTokens: '100000',
@@ -581,11 +582,12 @@ test('CAP_TO_HOLD caps overruns, supports zero fee and platform faults without e
     body: capBody(
       'overrun-job',
       at,
-      '150000000',
+      '345000000',
       procurement('attempt-overrun', at, {
         attribution: 'HOLD_OVERRUN',
+        inputMissTokens: '108400',
         costMicroCny: '300000',
-        holdOverrunMicroCny: '20000',
+        holdOverrunMicroCny: '213044',
       }),
     ),
   })
@@ -601,7 +603,7 @@ test('CAP_TO_HOLD caps overruns, supports zero fee and platform faults without e
       overrun.procurement.attribution,
       overrun.procurement.holdOverrunMicroCny,
     ],
-    ['100000000', '100000000', '0', 'HOLD_OVERRUN', '20000'],
+    ['100000000', '100000000', '0', 'HOLD_OVERRUN', '213044'],
   )
   assert.deepEqual(
     await rows(
@@ -726,7 +728,7 @@ test('concurrent renew/settle, response-loss recovery and expired late results',
     body: { ...usage('expire-job', t0), amount: '400000000' },
   })
   const raceAt = t0 + 60_000
-  const raceBody = capBody('race-job', raceAt, '100000000', procurement('attempt-race', raceAt))
+  const raceBody = capBody('race-job', raceAt, '141680000', procurement('attempt-race', raceAt))
   const [renewResult, settleResult] = await Promise.all([
     send(credits + '/holds/' + raceHold.hold.id + '/renew', {
       at: raceAt,
@@ -795,7 +797,7 @@ test('concurrent renew/settle, response-loss recovery and expired late results',
     body: capBody(
       'expire-job',
       expireAt,
-      '100000000',
+      '141680000',
       procurement('attempt-late-expired', expireAt),
     ),
   })
@@ -822,8 +824,9 @@ test('concurrent renew/settle, response-loss recovery and expired late results',
     expiredHold.hold.id,
   )
   const expiredDetails = JSON.parse(expiredAudit.details_json)
+  assert.equal(expiredDetails.reconciliation.procurement.terminationReason, 'NORMAL_COMPLETE')
   assert.equal(expiredDetails.reconciliation.reason, 'HOLD_EXPIRED')
-  assert.equal(expiredDetails.reconciliation.requestedUnits, '100000000')
+  assert.equal(expiredDetails.reconciliation.requestedUnits, '141680000')
   const ledgerAfterExpire = await rows('SELECT count(*) AS n FROM billing_credit_ledger')
   assert.deepEqual(
     await call(credits + '/holds/' + expiredHold.hold.id + '/settle', 200, {
@@ -832,7 +835,7 @@ test('concurrent renew/settle, response-loss recovery and expired late results',
       body: capBody(
         'expire-job',
         expireAt,
-        '100000000',
+        '141680000',
         procurement('attempt-late-expired', expireAt),
       ),
     }),
@@ -845,7 +848,7 @@ test('concurrent renew/settle, response-loss recovery and expired late results',
     body: capBody(
       'expire-job',
       expireAt,
-      '100000000',
+      '141680000',
       procurement('attempt-late-expired-2', expireAt),
     ),
   })
@@ -889,9 +892,9 @@ test('concurrent renew/settle, response-loss recovery and expired late results',
   const period = await periodLedgerCheck(helpers)
   assert.deepEqual(period, {
     granted,
-    available: '49900000000',
+    available: '49858320000',
     reserved: '0',
-    consumed: '100000000',
+    consumed: '141680000',
     expired: '0',
   })
 })
@@ -913,6 +916,7 @@ async function settleAbortSeries(
     const record =
       event.kind === 'fault'
         ? procurement(`attempt-${referenceId}`, at, {
+            terminationReason: 'PLATFORM_FAULT',
             attribution: 'PLATFORM_FAULT',
             usageSource: 'ZERO',
             estimatedInputTokens: '0',
@@ -925,19 +929,26 @@ async function settleAbortSeries(
             faultReason: 'UPSTREAM_TIMEOUT',
           })
         : procurement(`attempt-${referenceId}`, at, {
-            usageSource: event.kind === 'abort' ? 'FALLBACK_ESTIMATE' : 'OFFICIAL',
+            terminationReason: event.kind === 'abort' ? 'USER_ABORT' : 'NORMAL_COMPLETE',
+            usageSource: event.kind === 'abort' ? 'PARTIAL_OFFICIAL' : 'OFFICIAL',
+            usageEvidence: event.kind === 'abort' ? 'VVVM' : 'VVVV',
             abortRiskMicroCny: event.kind === 'abort' ? (event.risk ?? '100') : '0',
             inputHitTokens: '10',
             inputMissTokens: '10',
-            outputTokens: '10',
+            outputTokens: event.kind === 'abort' ? '0' : '10',
             estimatedInputTokens: '20',
             estimatedOutputTokens: '10',
-            costMicroCny: '1000',
+            costMicroCny: event.kind === 'abort' ? '21' : '101',
           })
     await call(credits + '/holds/' + hold.hold.id + '/settle', 200, {
       at,
       key: `settle-${referenceId}`,
-      body: capBody(referenceId, at, event.kind === 'fault' ? '0' : '50000000', record),
+      body: capBody(
+        referenceId,
+        at,
+        event.kind === 'fault' ? '0' : event.kind === 'abort' ? '24150' : '116150',
+        record,
+      ),
     })
   }
   const [state] = await rows(
@@ -948,6 +959,88 @@ async function settleAbortSeries(
   )
   return state
 }
+
+test('only explicit user aborts with incomplete receipts restrict the next hold', async (t) => {
+  const { buy, call, first } = await setup(t)
+  await buy()
+  let at = baseTime
+  async function hold() {
+    at += 1000
+    return call(credits + '/holds', 201, {
+      at,
+      key: 'hold-' + at,
+      body: { ...usage('risk-' + at, at), amount: '100000000' },
+    })
+  }
+  async function settle(terminationReason: string | undefined, usageSource: string, risk: string) {
+    const held = await hold()
+    const pending =
+      usageSource === 'FALLBACK_ESTIMATE' ||
+      !terminationReason ||
+      terminationReason === 'UNKNOWN' ||
+      terminationReason === 'PLATFORM_FAULT'
+    const attribution = pending ? 'ZERO_COST' : 'USER'
+    const charge = pending ? '0' : '230000'
+    const record = procurement('risk-' + at, at, {
+      terminationReason,
+      usageSource,
+      attribution,
+      usageEvidence: usageSource === 'PARTIAL_OFFICIAL' ? 'VVVM' : undefined,
+      inputHitTokens: '0',
+      inputMissTokens: '100',
+      outputTokens: '0',
+      costMicroCny: '200',
+      abortRiskMicroCny: risk,
+    })
+    const options = { at, key: 'settle-' + at, body: capBody('risk-' + at, at, charge, record) }
+    const path = credits + '/holds/' + held.hold.id + '/settle'
+    const result = await call(path, 200, options)
+    assert.deepEqual(await call(path, 200, options), result)
+    assert.equal(result.procurement.terminationReason, terminationReason ?? 'UNKNOWN')
+    assert.equal(result.procurement.abortRiskMicroCny, risk)
+    assert.equal(result.procurement.usageSource, usageSource)
+    assert.equal(result.procurement.attribution, attribution)
+    assert.equal(result.hold.settled, charge)
+    assert.deepEqual(
+      await first(
+        'SELECT termination_reason,usage_source,attribution,abort_risk_micro_cny FROM billing_ai_procurement WHERE attempt_id=?',
+        record.attemptId,
+      ),
+      {
+        termination_reason: terminationReason ?? 'UNKNOWN',
+        usage_source: usageSource,
+        attribution,
+        abort_risk_micro_cny: Number(risk),
+      },
+    )
+  }
+  const state = () =>
+    first(
+      'SELECT COALESCE(MAX(consecutive_aborts),0) AS n, COALESCE(MAX(daily_risk_micro_cny),0) AS risk FROM billing_abuse_state',
+    )
+  for (const reason of [
+    'NORMAL_COMPLETE',
+    'UPSTREAM_ERROR',
+    'PLATFORM_FAULT',
+    'UNKNOWN',
+    undefined,
+  ]) {
+    for (const source of ['PARTIAL_OFFICIAL', 'FALLBACK_ESTIMATE', 'PARTIAL_OFFICIAL'])
+      await settle(reason, source, '1000000')
+    assert.deepEqual(await state(), { n: 0, risk: 0 })
+    assert.equal((await hold()).abusePolicy, 'NORMAL')
+  }
+  await settle('USER_ABORT', 'PARTIAL_OFFICIAL', '0')
+  assert.deepEqual(await state(), { n: 1, risk: 0 })
+  await settle('NORMAL_COMPLETE', 'FALLBACK_ESTIMATE', '1000000')
+  assert.deepEqual(await state(), { n: 0, risk: 0 })
+  await settle('USER_ABORT', 'OFFICIAL', '1000000')
+  assert.deepEqual(await state(), { n: 0, risk: 0 })
+  for (const source of ['PARTIAL_OFFICIAL', 'FALLBACK_ESTIMATE', 'PARTIAL_OFFICIAL'])
+    await settle('USER_ABORT', source, '0')
+  assert.deepEqual(await state(), { n: 3, risk: 0 })
+  assert.equal((await hold()).abusePolicy, 'FORCE_NON_STREAM_AND_CAP_INPUT')
+})
 
 test('abuse state limits after three consecutive aborts, resets on completion and ignores platform faults', async (t) => {
   const helpers = await setup(t)
@@ -1075,12 +1168,21 @@ test('CAP_TO_HOLD rejects malformed and inconsistent requests without writing', 
     body: { ...usage('validate-job', at), amount: '100000000' },
   })
   const route = credits + '/holds/' + held.hold.id + '/settle'
-  const validRecord = procurement('attempt-invalid', at)
+  const validRecord = procurement('attempt-invalid', at, {
+    inputHitTokens: '0',
+    inputMissTokens: '20000',
+    outputTokens: '0',
+    costMicroCny: '40000',
+  })
   const invalid: Array<[string, unknown]> = [
+    [
+      'invalid termination',
+      capBody('validate-job', at, '10', { ...validRecord, terminationReason: 'TIMEOUT' }),
+    ],
     [
       'mode and segments',
       {
-        ...capBody('validate-job', at, '50000000', validRecord),
+        ...capBody('validate-job', at, '46000000', validRecord),
         segments: [{ occurredAt: at, amount: '1' }],
       },
     ],
@@ -1093,10 +1195,10 @@ test('CAP_TO_HOLD rejects malformed and inconsistent requests without writing', 
         procurement: validRecord,
       },
     ],
-    ['unknown mode', capBody('validate-job', at, '50000000', validRecord, { mode: 'CAP' })],
+    ['unknown mode', capBody('validate-job', at, '46000000', validRecord, { mode: 'CAP' })],
     [
       'extra procurement field',
-      capBody('validate-job', at, '50000000', { ...validRecord, note: 'x' }),
+      capBody('validate-job', at, '46000000', { ...validRecord, note: 'x' }),
     ],
     [
       'numeric requestedUnits',
@@ -1104,7 +1206,7 @@ test('CAP_TO_HOLD rejects malformed and inconsistent requests without writing', 
     ],
     [
       'numeric cost',
-      capBody('validate-job', at, '50000000', { ...validRecord, costMicroCny: 123200 }),
+      capBody('validate-job', at, '46000000', { ...validRecord, costMicroCny: 123200 }),
     ],
     ['leading zero requestedUnits', capBody('validate-job', at, '050000000', validRecord)],
     ['negative requestedUnits', capBody('validate-job', at, '-1', validRecord)],
@@ -1139,39 +1241,39 @@ test('CAP_TO_HOLD rejects malformed and inconsistent requests without writing', 
     ],
     [
       'user overrun cost',
-      capBody('validate-job', at, '50000000', { ...validRecord, holdOverrunMicroCny: '1' }),
+      capBody('validate-job', at, '46000000', { ...validRecord, holdOverrunMicroCny: '1' }),
     ],
     [
       'user zero source',
-      capBody('validate-job', at, '50000000', { ...validRecord, usageSource: 'ZERO' }),
+      capBody('validate-job', at, '46000000', { ...validRecord, usageSource: 'ZERO' }),
     ],
     [
       'unknown model',
-      capBody('validate-job', at, '50000000', { ...validRecord, model: 'molis/unknown' }),
+      capBody('validate-job', at, '46000000', { ...validRecord, model: 'molis/unknown' }),
     ],
     [
       'unknown pricing version',
-      capBody('validate-job', at, '50000000', { ...validRecord, pricingVersion: 'v2025.01' }),
+      capBody('validate-job', at, '46000000', { ...validRecord, pricingVersion: 'v2025.01' }),
     ],
     [
       'bad attempt id',
-      capBody('validate-job', at, '50000000', { ...validRecord, attemptId: 'bad id' }),
+      capBody('validate-job', at, '46000000', { ...validRecord, attemptId: 'bad id' }),
     ],
     [
       'future procurement occurrence',
-      capBody('validate-job', at, '50000000', { ...validRecord, occurredAt: at + 5_001 }),
+      capBody('validate-job', at, '46000000', { ...validRecord, occurredAt: at + 5_001 }),
     ],
     [
       'negative procurement occurrence',
-      capBody('validate-job', at, '50000000', { ...validRecord, occurredAt: -1 }),
+      capBody('validate-job', at, '46000000', { ...validRecord, occurredAt: -1 }),
     ],
     [
       'future usage occurrence',
-      capBody('validate-job', at, '50000000', validRecord, { occurredAt: at + 5_001 }),
+      capBody('validate-job', at, '46000000', validRecord, { occurredAt: at + 5_001 }),
     ],
     [
       'missing procurement',
-      { ...usage('validate-job', at), mode: 'CAP_TO_HOLD', requestedUnits: '50000000' },
+      { ...usage('validate-job', at), mode: 'CAP_TO_HOLD', requestedUnits: '46000000' },
     ],
   ]
   const baseline = {
@@ -1207,17 +1309,17 @@ test('CAP_TO_HOLD rejects malformed and inconsistent requests without writing', 
   const missing = await send(credits + '/holds/absent/settle', {
     at,
     key: 'missing-hold',
-    body: capBody('validate-job', at, '50000000', procurement('attempt-missing', at)),
+    body: capBody('validate-job', at, '46000000', procurement('attempt-missing', at)),
   })
   assert.equal(missing.status, 404)
   assert.equal(missing.error.code, 'NOT_FOUND')
   const accepted = await call(route, 200, {
     at,
     key: 'validate-tolerance-ok',
-    body: capBody('validate-job', at, '50000000', validRecord, { occurredAt: at + 5_000 }),
+    body: capBody('validate-job', at, '46000000', validRecord, { occurredAt: at + 5_000 }),
   })
   assert.equal(accepted.hold.status, 'CLOSED')
-  assert.equal(accepted.hold.settled, '50000000')
+  assert.equal(accepted.hold.settled, '46000000')
 })
 
 test('ledger includes complete task totals even with one event per page and keeps procurement private', async (t) => {
@@ -1315,4 +1417,209 @@ test('ledger preserves the parent task while the title call is pending and after
   await open('bad-kind', baseTime + 6, { ...task, taskType: 'unknown' }, 400)
   await open('bad-title', baseTime + 7, { ...task, taskDetail: '长'.repeat(81) }, 400)
   await open('bad-data', baseTime + 8, { ...task, prompt: 'not a title' }, 400)
+})
+
+test('provider input, platform procurement and pending usage settle once without cross-attribution', async (t) => {
+  const { buy, call, first } = await setup(t)
+  await buy()
+  const at = baseTime + 10_000
+  const cases = [
+    ['UPSTREAM_ERROR', 'OFFICIAL', 'USER', '100', '200', '230000', 'CONFIRMED'],
+    ['UPSTREAM_ERROR', 'PARTIAL_OFFICIAL', 'USER', '100', '200', '230000', 'PARTIAL'],
+    ['PLATFORM_FAULT', 'ZERO', 'PLATFORM_FAULT', '100', '200', '0', 'PENDING'],
+    ['UPSTREAM_ERROR', 'ZERO', 'ZERO_COST', '0', '0', '0', 'PENDING'],
+    ['UPSTREAM_ERROR', 'OFFICIAL', 'ZERO_COST', '0', '0', '0', 'CONFIRMED'],
+  ]
+  for (const [i, values] of cases.entries()) {
+    const [terminationReason, usageSource, attribution, miss, cost, requested, status] = values
+    const ref = 'provider-' + i
+    const held = await call(credits + '/holds', 201, {
+      at,
+      key: 'hold-' + ref,
+      body: { ...usage(ref, at), amount: '5000000' },
+    })
+    const path = credits + '/holds/' + held.hold.id + '/settle'
+    const record = procurement('attempt-' + ref, at, {
+      terminationReason,
+      usageSource,
+      attribution,
+      inputHitTokens: '0',
+      inputMissTokens: miss,
+      usageEvidence: usageSource === 'PARTIAL_OFFICIAL' ? 'VVVM' : undefined,
+      outputTokens: '0',
+      costMicroCny: cost,
+    })
+    const options = { at, key: 'settle-' + ref, body: capBody(ref, at, requested, record) }
+    const result = await call(path, 200, options)
+    assert.deepEqual(await call(path, 200, options), result)
+    assert.equal(result.procurement.meteringStatus, status)
+    assert.equal(result.hold.settled, requested)
+    assert.equal(result.hold.released, String(5000000n - BigInt(requested)))
+    assert.deepEqual(
+      await first(
+        'SELECT count(*) AS n, sum(cost_micro_cny) AS cost, sum(billed_units) AS billed FROM billing_ai_procurement WHERE hold_id=?',
+        held.hold.id,
+      ),
+      { n: 1, cost: Number(cost), billed: Number(requested) },
+    )
+  }
+  assert.equal((await first('SELECT count(*) AS n FROM billing_abuse_state')).n, 0)
+})
+
+test('unverified token estimates and fabricated tokenizer metadata cannot authorize a charge', async (t) => {
+  const { buy, call, send, first } = await setup(t)
+  await buy()
+  const at = baseTime + 1000
+  const ref = 'pending-check'
+  const held = await call(credits + '/holds', 201, {
+    at,
+    key: 'hold-' + ref,
+    body: { ...usage(ref, at), amount: '200000000' },
+  })
+  const path = credits + '/holds/' + held.hold.id + '/settle'
+  for (const [i, fields] of [
+    { usageSource: 'FALLBACK_ESTIMATE' },
+    { meteringStatus: 'PENDING' },
+    { terminationReason: 'UNKNOWN' },
+    { usageEvidence: 'MMMM' },
+    { usageEvidence: 'VVVX' },
+    { inputHitTokens: '1', inputMissTokens: '0', outputTokens: '0', costMicroCny: '1' },
+    {
+      usageEvidence: 'VVVV',
+      inputHitTokens: '0',
+      inputMissTokens: '0',
+      outputTokens: '0',
+      costMicroCny: '0',
+    },
+    { usageSource: 'PARTIAL_OFFICIAL', usageEvidence: 'MMMV', outputTokens: '0' },
+    { usageSource: 'PARTIAL_OFFICIAL', usageEvidence: 'VMMM', outputTokens: '0' },
+    { usageSource: 'PARTIAL_OFFICIAL', usageEvidence: 'VVVM' },
+    { usageSource: 'PARTIAL_OFFICIAL' },
+    { usageEvidence: 'VVVV', costMicroCny: '122000' },
+    { tokenizer: { version: 'fake', sha256: 'invalid' } },
+    { usageSource: 'ZERO', attribution: 'ZERO_COST' },
+    { terminationReason: 'PLATFORM_FAULT' },
+  ].entries()) {
+    const result = await send(path, {
+      at,
+      key: 'invalid-' + i,
+      body: capBody(ref, at, '141680000', procurement('invalid-' + i, at, fields)),
+    })
+    assert.equal(result.status, 400)
+  }
+  assert.equal((await first('SELECT count(*) AS n FROM billing_ai_procurement')).n, 0)
+  assert.equal(
+    (await first('SELECT status FROM billing_credit_hold WHERE id=?', held.hold.id)).status,
+    'OPEN',
+  )
+})
+
+for (const status of ['REVOKED', 'EXPIRED']) {
+  test('manual release and timeout never restore an invalid period ' + status, async (t) => {
+    const { db, call, buy, first } = await setup(t)
+    await buy()
+    const at = baseTime + 12000
+    const holds = []
+    for (const ref of ['manual', 'timeout']) {
+      const body = usage(ref, at)
+      const { hold } = await call(credits + '/holds', 201, {
+        at,
+        key: 'hold-' + ref,
+        body: { ...body, amount: '100' },
+      })
+      holds.push({ ref, hold, body })
+    }
+    await db
+      .prepare(
+        'UPDATE billing_credit_period SET status=?,expired=expired+available,available=0,version=version+1',
+      )
+      .bind(status)
+      .run()
+    for (const { ref, hold, body } of holds) {
+      const path = credits + '/holds/' + hold.id + '/release'
+      const opts = {
+        at: ref === 'manual' ? at + 1 : hold.expiresAt + 1,
+        key: 'release-' + ref,
+        body,
+      }
+      const result = await call(path, 200, opts)
+      assert.deepEqual(await call(path, 200, opts), result)
+      assert.deepEqual(
+        [result.hold.expired, result.hold.released, result.hold.reserved],
+        ['100', '0', '0'],
+      )
+      assert.deepEqual(
+        await first(
+          "SELECT count(*) AS n,sum(delta_available) AS a,sum(delta_expired) AS e FROM billing_credit_ledger WHERE kind='RELEASE' AND hold_id=?",
+          hold.id,
+        ),
+        { n: 1, a: 0, e: 100 },
+      )
+    }
+    assert.deepEqual(
+      await first('SELECT status,available,reserved,expired FROM billing_credit_period'),
+      { status, available: 0, reserved: 0, expired: Number(granted) },
+    )
+  })
+}
+
+test('only verified model-specific evidence can settle received output and replay it once', async (t) => {
+  const { buy, call, send, first } = await setup(t)
+  await buy()
+  const at = baseTime + 1000
+  const ref = 'v4-fallback'
+  const held = await call(credits + '/holds', 201, {
+    at,
+    key: 'hold-' + ref,
+    body: { ...usage(ref, at), amount: '200000' },
+  })
+  const path = credits + '/holds/' + held.hold.id + '/settle'
+  const evidence = {
+    meteringStatus: 'ESTIMATED',
+    usageSource: 'FALLBACK_ESTIMATE',
+    usageEvidence: 'MMMT',
+    modelVersion: 'DeepSeek-V4.1-Flash-1214',
+    tokenizerVersion: '1589ebaad349c28fa53ee02584ff0b48c1728522',
+    tokenizerSha256: 'c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b',
+    inputHitTokens: '0',
+    inputMissTokens: '0',
+    outputTokens: '2',
+    costMicroCny: '16',
+    terminationReason: 'UPSTREAM_ERROR',
+  }
+  for (const [i, change] of [
+    { tokenizerVersion: null },
+    { tokenizerSha256: '0'.repeat(64) },
+    { modelVersion: 'DeepSeek-V4-Pro-0813' },
+    { usageEvidence: 'MMTM' },
+    { usageEvidence: 'MMMM' },
+    { usageEvidence: 'VVVT' },
+    { meteringStatus: 'CONFIRMED' },
+    { outputTokens: '10000' },
+    { usageSource: 'OFFICIAL' },
+  ].entries()) {
+    const bad = procurement('bad-v4-' + i, at, { ...evidence, ...change })
+    assert.equal(
+      (
+        await send(path, {
+          at,
+          key: 'bad-v4-' + i,
+          body: capBody(ref, at, '18400', bad),
+        })
+      ).status,
+      400,
+    )
+  }
+  const options = { at, key: ref, body: capBody(ref, at, '18400', procurement(ref, at, evidence)) }
+  const settled = await call(path, 200, options)
+  assert.deepEqual(await call(path, 200, options), settled)
+  assert.equal(settled.hold.settled, '18400')
+  assert.equal(settled.hold.released, '181600')
+  const row = await first('SELECT * FROM billing_ai_procurement WHERE attempt_id=?', ref)
+  assert.equal(row.model_version, evidence.modelVersion)
+  assert.equal(row.tokenizer_version, evidence.tokenizerVersion)
+  assert.equal(row.tokenizer_sha256, evidence.tokenizerSha256)
+  assert.equal(row.usage_evidence, 'MMMT')
+  assert.equal(row.metering_status, 'ESTIMATED')
+  assert.equal((await first('SELECT count(*) AS n FROM billing_ai_procurement')).n, 1)
 })

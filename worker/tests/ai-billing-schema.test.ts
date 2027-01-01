@@ -182,12 +182,40 @@ test('0004 creates seven STRICT tables', (t) => {
   }
 })
 
-test('readiness requires the plan tier column even with an empty catalog', (t) => {
-  const db = database(t, '0006')
+test('readiness requires both plan tier and AI termination columns even with an empty catalog', (t) => {
+  const db = database(t, '0007')
   assert.throws(() => db.prepare(readiness).get(), /no such column: tier_rank/)
   db.exec(readFileSync(new URL('0008_plan_tier_and_upgrade.sql', migrations), 'utf8'))
+  assert.throws(() => db.prepare(readiness).get(), /termination_reason/)
+  db.exec(readFileSync(new URL('0009_ai_termination_and_audit.sql', migrations), 'utf8'))
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM billing_plan').get()?.n, 0)
   assert.equal(db.prepare(readiness).get()?.ok, 1)
+})
+
+test('readiness rejects an incomplete metering rollout', (t) => {
+  const db = database(t, null)
+  for (const [table, fields] of [
+    [
+      'billing_ai_procurement',
+      [
+        'termination_reason',
+        'metering_status',
+        'usage_evidence',
+        'model_version',
+        'tokenizer_version',
+        'tokenizer_sha256',
+      ],
+    ],
+    ['billing_ai_monthly_rollup', ['pending_calls', 'partial_calls', 'estimated_calls']],
+  ] as const) {
+    for (const field of fields) {
+      db.exec('SAVEPOINT incomplete')
+      db.exec(`ALTER TABLE ${table} DROP COLUMN ${field}`)
+      assert.throws(() => db.prepare(readiness).get(), new RegExp('no such column: ' + field))
+      db.exec('ROLLBACK TO incomplete; RELEASE incomplete')
+      assert.equal(db.prepare(readiness).get()?.ok, 1)
+    }
+  }
 })
 
 test('full schema readiness requires all seven AI tables, indexes and triggers', (t) => {
@@ -1062,4 +1090,38 @@ test('refunded procurement identity and settled units cannot be swapped, replace
     refunded,
   )
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+})
+
+test('0009 preserves legacy attempts without guessing termination from usage or risk', (t) => {
+  const db = database(t, '0006')
+  seed(db)
+  insert(db, 'billing_ai_procurement', {
+    ...procurement,
+    usage_source: 'PARTIAL_OFFICIAL',
+    abort_risk_micro_cny: 100,
+  })
+  db.exec(readFileSync(new URL('0009_ai_termination_and_audit.sql', migrations), 'utf8'))
+  assert.deepEqual(
+    {
+      ...db
+        .prepare(
+          'SELECT termination_reason, usage_source, attribution, abort_risk_micro_cny FROM billing_ai_procurement',
+        )
+        .get(),
+    },
+    {
+      termination_reason: 'UNKNOWN',
+      usage_source: 'PARTIAL_OFFICIAL',
+      attribution: 'USER',
+      abort_risk_micro_cny: 100,
+    },
+  )
+  assert.throws(
+    () => db.exec("UPDATE billing_ai_procurement SET termination_reason='ABORT'"),
+    /CHECK/,
+  )
+  assert.throws(
+    () => db.exec('UPDATE billing_ai_procurement SET termination_reason=NULL'),
+    /NOT NULL/,
+  )
 })

@@ -43,6 +43,7 @@ function procurement(
     model: 'molis/deepseek-flash',
     upstreamRequestId: 'upstream-' + attemptId,
     pricingVersion: 'v2026.12',
+    terminationReason: 'NORMAL_COMPLETE',
     usageSource: 'OFFICIAL',
     attribution: 'USER',
     estimatedInputTokens: '100000',
@@ -284,6 +285,7 @@ test('rollup aggregates by Shanghai month, provider/model and credit period with
     procurementOverrides: {
       provider: 'deepseek',
       model: 'molis/deepseek-flash',
+      terminationReason: 'PLATFORM_FAULT',
       usageSource: 'ZERO',
       attribution: 'PLATFORM_FAULT',
       estimatedInputTokens: '0',
@@ -292,7 +294,7 @@ test('rollup aggregates by Shanghai month, provider/model and credit period with
       inputMissTokens: '0',
       outputTokens: '0',
       costMicroCny: '5000',
-      faultReason: 'UPSTREAM_ERROR',
+      faultReason: 'PLATFORM_FAULT',
     },
   })
 
@@ -303,19 +305,32 @@ test('rollup aggregates by Shanghai month, provider/model and credit period with
     attemptId: 'attempt-overrun',
     at: januaryEndAt,
     holdAmount: '1000',
-    requested: '2000',
+    requested: '1150000',
     procurementOverrides: {
       provider: 'openai',
       model: 'molis/deepseek-v4-pro',
       usageSource: 'OFFICIAL',
       attribution: 'HOLD_OVERRUN',
+      inputHitTokens: '3333',
+      inputMissTokens: '0',
+      outputTokens: '0',
       costMicroCny: '1000',
-      holdOverrunMicroCny: '500',
+      holdOverrunMicroCny: '1000',
       abortRiskMicroCny: '300',
     },
   })
 
   await cleanup(baseTime + 4 * 86_400_000)
+  assert.deepEqual(
+    await rows(
+      'SELECT month, pending_calls, partial_calls FROM billing_ai_monthly_rollup ORDER BY month, provider',
+    ),
+    [
+      { month: '2027-01', pending_calls: 0, partial_calls: 0 },
+      { month: '2027-01', pending_calls: 0, partial_calls: 0 },
+      { month: '2027-02', pending_calls: 1, partial_calls: 0 },
+    ],
+  )
   assert.deepEqual(
     await rows(
       `SELECT month, provider, model, call_count,
@@ -357,13 +372,13 @@ test('rollup aggregates by Shanghai month, provider/model and credit period with
         call_count: 1,
         estimated_input_tokens: '100000',
         estimated_output_tokens: '10000',
-        input_hit_tokens: '80000',
-        input_miss_tokens: '20000',
-        output_tokens: '10000',
+        input_hit_tokens: '3333',
+        input_miss_tokens: '0',
+        output_tokens: '0',
         cost_micro_cny: '1000',
         billed_units: '1000',
         platform_fault_micro_cny: '0',
-        hold_overrun_micro_cny: '500',
+        hold_overrun_micro_cny: '1000',
         abort_risk_micro_cny: '300',
         updated_at: baseTime + 4 * 86_400_000,
       },
@@ -871,4 +886,49 @@ test('rollup cursor and sequence handling preserve 64-bit values beyond JavaScri
     ),
     { call_count: '5', cost_micro_cny: '77' },
   )
+})
+
+test('monthly rollup separates tokenized calls from partial receipts and unresolved calls', async (t) => {
+  const helpers = await setup(t)
+  await seedBase(helpers)
+  const at = baseTime + 20000
+  const evidence = {
+    meteringStatus: 'ESTIMATED',
+    usageSource: 'FALLBACK_ESTIMATE',
+    usageEvidence: 'MMMT',
+    modelVersion: 'DeepSeek-V4.1-Flash-1214',
+    tokenizerVersion: '1589ebaad349c28fa53ee02584ff0b48c1728522',
+    tokenizerSha256: 'c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b',
+    inputHitTokens: '0',
+    inputMissTokens: '0',
+    outputTokens: '2',
+    costMicroCny: '16',
+  }
+  await helpers.settleCap({
+    referenceId: 'v4-tokenized',
+    attemptId: 'v4-tokenized',
+    at,
+    holdAmount: '10000',
+    requested: '18400',
+    procurementOverrides: {
+      ...evidence,
+      attribution: 'HOLD_OVERRUN',
+      holdOverrunMicroCny: '8',
+    },
+  })
+  for (const time of [at + 1000, at + 2000]) {
+    await helpers.cleanup(time)
+    assert.deepEqual(
+      await helpers.first(
+        'SELECT call_count, estimated_calls, partial_calls, pending_calls, billed_units FROM billing_ai_monthly_rollup',
+      ),
+      {
+        call_count: 2,
+        estimated_calls: 1,
+        partial_calls: 0,
+        pending_calls: 0,
+        billed_units: 141690000,
+      },
+    )
+  }
 })

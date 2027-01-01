@@ -9,15 +9,14 @@ use crate::{
         identity::{Owner, OwnerKind},
         logging::RequestEvents,
         storage::{self, CommitFailure, integer, prepare},
-        units::Amount,
     },
     maintenance::{BatchResult, CLEANUP_BATCH, MaintenanceLog},
 };
 
 use super::{
-    model::{CreditPeriod, CreditScope, Delta, LedgerEntry, SYSTEM},
+    model::{CreditPeriod, CreditScope, LedgerEntry, SYSTEM},
     mutations::{HoldRow, read_hold, update_period},
-    periods::{read_period, sync_until},
+    periods::sync_until,
 };
 
 #[derive(Deserialize)]
@@ -70,7 +69,6 @@ pub(crate) async fn sync_due(
 #[derive(Deserialize)]
 struct DueHold {
     id: String,
-    occurred_at: i64,
 }
 
 pub(super) async fn release_due_holds(
@@ -97,7 +95,15 @@ pub(super) async fn release_due_holds(
                 db,
                 [
                     read_hold(db, scope, &row.id)?,
-                    read_period(db, scope, row.occurred_at)?,
+                    // Time-based lookup excludes revoked periods and may match a
+                    // replacement plan. Always use the period bound to this hold.
+                    prepare(db, "SELECT p.id,p.starts_at,p.expires_at,p.version,p.status,
+                             CAST(p.granted AS TEXT) AS granted, CAST(p.available AS TEXT) AS available,
+                             CAST(p.consumed AS TEXT) AS consumed, CAST(p.reserved AS TEXT) AS reserved,
+                             CAST(p.expired AS TEXT) AS expired
+                             FROM billing_credit_hold h JOIN billing_credit_period p ON h.credit_period_id=p.id
+                             WHERE h.id=? AND h.product=? AND h.owner_kind=? AND h.owner_id=?",
+                             &[row.id.as_str().into(),scope.product.into(),scope.owner.kind.as_str().into(),scope.owner.id.as_str().into()])?,
                 ],
             )
             .await?;
@@ -111,16 +117,8 @@ pub(super) async fn release_due_holds(
             if period.id != updated.credit_period_id {
                 return Err(ApiError::BILLING_UNAVAILABLE);
             }
-            if period.status == "EXPIRED" {
-                // The month closed after the hold read.
-                if attempt == 3 {
-                    return Err(ApiError::VERSION_CONFLICT);
-                }
-                continue;
-            }
             let amount = updated.reserved;
-            updated.reserved = Amount::ZERO;
-            updated.released = updated.released.apply(amount.wide())?;
+            let delta = updated.clear_reservation(&period, hold.expires_at)?;
             updated.status = "EXPIRED";
             let detail = json!({"reason": "HOLD_TIMEOUT", "amount": amount});
             let audit = Audit {
@@ -134,11 +132,6 @@ pub(super) async fn release_due_holds(
                 request_id: events.id,
                 details: &detail,
                 created_at: now,
-            };
-            let delta = Delta {
-                available: amount.wide(),
-                reserved: -amount.wide(),
-                ..Delta::default()
             };
             let mut batch = hold.update(db, &updated, now)?.to_vec();
             batch.extend(update_period(db, &period, &delta, now)?);

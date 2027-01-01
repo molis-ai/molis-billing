@@ -70,6 +70,30 @@ impl HoldStatus {
     }
 }
 
+impl Hold {
+    // A release can only return value to its own, still usable credit period.
+    pub(in crate::credit) fn clear_reservation(
+        &mut self,
+        period: &CreditPeriod,
+        at: i64,
+    ) -> ApiResult<Delta> {
+        let amount = self.reserved.wide();
+        self.reserved = Amount::ZERO;
+        let mut delta = Delta {
+            reserved: -amount,
+            ..Delta::default()
+        };
+        if period.status == "ACTIVE" && at < period.expires_at {
+            self.released = self.released.apply(amount)?;
+            delta.available = amount;
+        } else {
+            self.expired = self.expired.apply(amount)?;
+            delta.expired = amount;
+        }
+        Ok(delta)
+    }
+}
+
 impl HoldRow {
     pub(in crate::credit) fn snapshot(&self) -> Hold {
         Hold {
@@ -308,10 +332,7 @@ impl Write<'_> {
                 return Err(ApiError::BILLING_UNAVAILABLE);
             }
             mutation.period_id = Some(period.id.clone());
-            mutation.delta.available = hold.reserved.wide();
-            mutation.delta.reserved = -hold.reserved.wide();
-            hold.released = hold.released.apply(hold.reserved.wide())?;
-            hold.reserved = Amount::ZERO;
+            mutation.delta = hold.clear_reservation(&period, self.now)?;
             hold.status = "CLOSED";
             mutation
                 .statements
