@@ -82,7 +82,9 @@ Billing 使用 `AUTH` 绑定分别连接 `molis-auth-test`、`molis-auth-product
 
 ### 套餐资源与团队席位
 
-目录套餐和订阅的当前、未来服务期都有 `entitlements: {syncEnabled, storageLimitBytes, historyRetentionDays, seatLimit}`。目录使用在售版本，服务期通过订单引用原不可变版本。个人版本的 `seatLimit` 为 null。存储字节数、历史保留天数和非空席位上限均为非负十进制整数字符串。关闭同步的版本存储和历史配额均为 `"0"`。已用席位数 `usedSeats` 为当前列表计数。
+目录套餐和订阅的当前、未来服务期都有 `entitlements: {syncEnabled, storageLimitBytes, historyRetentionDays, seatLimit}`。目录通过 `billing_plan.current_version` 读取在售版本。当前和未来服务期分别通过订单的 `planId`、`planVersion` 读取不可变的 `billing_plan_version`，目录换版不会改写已购服务期。个人版本的 `seatLimit` 为 null。存储字节数、历史保留天数和非空席位上限均为非负十进制整数字符串。其中 `storageLimitBytes` 和 `historyRetentionDays` 必须匹配 `^(0|[1-9][0-9]*)$`，不接受 JSON 数字、符号、小数或多余前导零。关闭同步的版本存储和历史配额均为 `"0"`。已用席位数 `usedSeats` 为当前列表计数。
+
+`POST /api/v1/entitlements/check?product=WORK&ownerKind=USER|TENANT&ownerId=<id>` 按请求时生效的服务期返回权益。续订的未来服务期从 `startsAt` 起生效，原服务期到 `endsAt` 即失效。调用方直接读取当前权益中的 `historyRetentionDays`，不得根据套餐名或目录最新版本推算。合法的 `"0"` 表示零天，权益为空表示未取得资源权益，调用失败或字段非法须按权益不可用处理。团队保留天数表示已购配额，具体文档类型的支持范围由 Work 确定。
 
 权益检查返回 `{active, planId, planVersion, endsAt, seatAssigned, entitlements}`。无当前服务期时，`active` 和 `seatAssigned` 为 false，其他字段为 null。团队响应另含 `mySeatAssigned`，只表示经验证的当前成员是否仍有该产品的活跃席位记录，独立于服务期。过期时该字段可为 true，但不授予付费权益。个人响应不含该字段。个人已订阅即拥有权益。团队已订阅但本人无活跃席位时，`active` 仍为 true，`seatAssigned` 为 false，`entitlements` 为 null。产品调用方用 `entitlements !== null` 判断是否取得资源权益。
 
