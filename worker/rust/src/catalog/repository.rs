@@ -35,7 +35,7 @@ where
 
 fn quotes() -> String {
     format!(
-        "SELECT p.plan_id, p.current_version AS plan_version,
+        "SELECT p.plan_id, p.current_version AS plan_version, v.tier_rank,
     p.product, p.owner_kind, v.name, v.currency, CAST(v.monthly_price_minor AS TEXT) AS monthly_price_minor,
     CAST(v.yearly_price_minor AS TEXT) AS yearly_price_minor,
     CAST(v.monthly_credits AS TEXT) AS monthly_credits,
@@ -51,6 +51,7 @@ fn quotes() -> String {
 pub(crate) struct Quote {
     pub(crate) plan_id: String,
     pub(crate) plan_version: i64,
+    pub(crate) tier_rank: i32,
     pub(crate) product: String,
     pub(crate) owner_kind: OwnerKind,
     pub(crate) name: String,

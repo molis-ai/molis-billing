@@ -1,6 +1,6 @@
 SELECT
   EXISTS (SELECT current_version FROM billing_plan LIMIT 1) AS plans,
-  EXISTS (SELECT created_at,sync_enabled,storage_limit_bytes,history_retention_days,seat_limit,ai_revenue_minor FROM billing_plan_version LIMIT 1) AS plan_versions,
+  EXISTS (SELECT tier_rank,created_at,sync_enabled,storage_limit_bytes,history_retention_days,seat_limit,ai_revenue_minor FROM billing_plan_version LIMIT 1) AS plan_versions,
   EXISTS (SELECT version,ai_revenue_minor FROM billing_order LIMIT 1) AS orders,
   EXISTS (SELECT anchor_at FROM billing_subscription LIMIT 1) AS subscriptions,
   EXISTS (SELECT credits_complete FROM billing_order_service_period LIMIT 1) AS service_periods,

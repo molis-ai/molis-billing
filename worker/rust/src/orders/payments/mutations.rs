@@ -20,13 +20,15 @@ impl Orders<'_> {
         order: &mut Order,
         record: &PaymentEvent<'_>,
         current: Option<&ServicePeriod>,
+        upgrade: bool,
         now: i64,
     ) -> ApiResult<Option<(Anchor, Period)>> {
         if order.status != Status::PendingPayment {
             return Err(ApiError::VERSION_CONFLICT);
         }
-        let current_anchor = current.map(ServicePeriod::anchor);
-        let renewal = current
+        let continuing = current.filter(|_| !upgrade);
+        let current_anchor = continuing.map(ServicePeriod::anchor);
+        let renewal = continuing
             .zip(current_anchor.as_ref())
             .map(|(current, anchor)| calendar::Renewal {
                 anchor,
@@ -57,6 +59,53 @@ impl Orders<'_> {
                order_id=?7 AND revoked_at IS NULL AND starts_at<=now AND ends_at>now))",
             &values,
         )?);
+        if let Some(term) = current
+            && term.starts_at == order.created_at
+        {
+            // With tied clocks, require proof that the current payment
+            // preceded checkout whenever either purchase cuts a term short.
+            // Ordinary same-tier purchases still honor their frozen quotes.
+            batch.push(self.time_guard(
+                "(?8=0 AND NOT EXISTS (SELECT 1 FROM billing_audit
+                    WHERE id='upgrade-expire:'||?6))
+                 OR EXISTS (SELECT 1 FROM billing_audit created
+                   JOIN billing_payment_event e ON e.order_id=?6 AND e.event_kind='PAYMENT'
+                   JOIN billing_audit paid ON paid.id=e.audit_id
+                   WHERE created.product=?2 AND created.owner_kind=?3 AND created.owner_id=?4
+                     AND created.created_at=?5 AND created.operation='billing.order.create'
+                     AND created.target_id=?7 AND paid.rowid<created.rowid)",
+                &[
+                    integer(now)?,
+                    order.product.as_str().into(),
+                    order.owner_kind.as_str().into(),
+                    order.owner_id.as_str().into(),
+                    integer(order.created_at)?,
+                    term.order_id.as_str().into(),
+                    order.id.as_str().into(),
+                    integer(i64::from(upgrade))?,
+                ],
+            )?);
+        }
+        if upgrade {
+            // Retain the old order in the time guard even though its calendar
+            // will not be reused. A rollover during checkout requires a reread.
+            batch.push(
+                self.time_guard(
+                    "EXISTS (SELECT 1 FROM billing_credit_period c
+                 WHERE c.order_id=?2 AND c.status='ACTIVE' AND c.starts_at<=?1 AND c.expires_at>now
+                   AND NOT EXISTS (SELECT 1 FROM billing_credit_hold h
+                       WHERE h.credit_period_id=c.id AND h.status='OPEN' AND h.expires_at<=now))",
+                    &[
+                        integer(now)?,
+                        current
+                            .ok_or(ApiError::VERSION_CONFLICT)?
+                            .order_id
+                            .as_str()
+                            .into(),
+                    ],
+                )?,
+            );
+        }
         batch.push(prepare(
             self.db,
             "UPDATE billing_order SET status='PAID', paid_at=?, payment_provider=?,
@@ -68,7 +117,15 @@ impl Orders<'_> {
                 order.id.as_str().into(),
             ],
         )?);
-        let subscription_id = if let Some(period) = current {
+        order.status = Status::Paid;
+        order.paid_at = Some(now);
+        order.starts_at = Some(period.starts_at);
+        order.ends_at = Some(period.ends_at);
+        if upgrade {
+            // The atomic replacement batch owns both inserts and the first grant.
+            return Ok(Some((anchor, period)));
+        }
+        let subscription_id = if let Some(period) = continuing {
             period.subscription_id.clone()
         } else {
             let id = new_id();
@@ -107,10 +164,6 @@ impl Orders<'_> {
                 integer(period.ends_at)?,
             ],
         )?);
-        order.status = Status::Paid;
-        order.paid_at = Some(now);
-        order.starts_at = Some(period.starts_at);
-        order.ends_at = Some(period.ends_at);
         Ok((period.starts_at == now).then_some((anchor, period)))
     }
 

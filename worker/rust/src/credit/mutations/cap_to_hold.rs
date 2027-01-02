@@ -189,11 +189,25 @@ impl Write<'_> {
             let order_id = period_row.order_id.clone();
             let period = period_row.into_credit_period();
             let abuse_row = storage::first_row::<AbuseRow>(&abuse)?;
-            let valid = row.status == HoldStatus::Open
+            let occurred_at = input
+                .procurement
+                .occurred_at
+                .unwrap_or(self.usage.occurred_at);
+            // An upgrade moved the outstanding reservation into expired. Only work
+            // that actually predates the cutover can still draw on that amount.
+            let before_cutover = row.created_at.max(row.occurred_at)..period.expires_at;
+            let upgraded = row.upgraded != 0
+                && row.status == HoldStatus::Expired
+                && period.status == "EXPIRED"
+                && row.expired != Amount::ZERO
+                && self.now < row.expires_at
+                && before_cutover.contains(&self.usage.occurred_at)
+                && before_cutover.contains(&occurred_at);
+            let active = row.status == HoldStatus::Open
                 && self.now < row.expires_at
                 && period.status == "ACTIVE"
                 && self.now < period.expires_at;
-            if !valid {
+            if !active && !upgraded {
                 let reason = reconcile_reason(&row, self.now);
                 if let Some(reply) = self
                     .commit_reconcile(&key, &hash, &attempt_audit_id, input, &row, reason)
@@ -203,7 +217,7 @@ impl Write<'_> {
                 }
                 continue;
             }
-            let reserved = row.reserved;
+            let reserved = if upgraded { row.expired } else { row.reserved };
             input
                 .procurement
                 .validate_settlement(input.requested_units, reserved)?;
@@ -216,20 +230,28 @@ impl Write<'_> {
             let mut updated_hold = row.snapshot();
             updated_hold.reserved = Amount::ZERO;
             updated_hold.settled = updated_hold.settled.apply(settled.wide())?;
-            updated_hold.released = updated_hold.released.apply(released.wide())?;
             updated_hold.status = "CLOSED";
-            let delta = Delta {
-                available: released.wide(),
-                reserved: -reserved.wide(),
+            let mut settlement = Delta {
                 consumed: settled.wide(),
                 ..Delta::default()
             };
+            // Procurement records the entire unbilled remainder in both cases.
+            // Only an active reservation returns it to the available balance.
+            let delta = if upgraded {
+                updated_hold.expired = released;
+                settlement.expired = -settled.wide();
+                settlement
+            } else {
+                updated_hold.released = updated_hold.released.apply(released.wide())?;
+                settlement.reserved = -settled.wide();
+                Delta {
+                    available: released.wide(),
+                    reserved: -reserved.wide(),
+                    ..settlement
+                }
+            };
             let settle_ledger_id = (settled != Amount::ZERO).then(new_id);
-            let release_ledger_id = (released != Amount::ZERO).then(new_id);
-            let occurred_at = input
-                .procurement
-                .occurred_at
-                .unwrap_or(self.usage.occurred_at);
+            let release_ledger_id = (!upgraded && released != Amount::ZERO).then(new_id);
             let record = Record {
                 input: &input.procurement,
                 hold_id: &row.id,
@@ -301,11 +323,7 @@ impl Write<'_> {
                         period_id: &period.id,
                         hold_id: Some(&row.id),
                         kind: "SETTLE",
-                        delta: Delta {
-                            consumed: settled.wide(),
-                            reserved: -settled.wide(),
-                            ..Delta::default()
-                        },
+                        delta: settlement,
                         reference: Some(&self.usage.reference_id),
                         actor: Some(&self.usage.actor_user_id),
                         occurred_at: self.usage.occurred_at,

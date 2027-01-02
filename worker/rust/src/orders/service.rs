@@ -242,21 +242,28 @@ impl<'a> Orders<'a> {
             }
             let quote = catalog::require_quote(storage::first_row(&quote)?)?;
             let timeline = Timeline::from_rows(storage::rows(&timeline)?, now)?;
-            timeline.require_plan(&body.plan_id)?;
+            timeline.require_available_period()?;
+            timeline.require_order_tier(&quote.plan_id, quote.tier_rank)?;
             let order = Order::pending(subject, user, &quote, body.interval, &zone, now);
             let reply = ApiReply::new(201, order.data(now));
             let mut values = vec![integer(now)?];
             values.extend(subject.bind());
             values.extend([order.plan_id.as_str().into(), integer(order.plan_version)?]);
+            values.push(integer(i64::from(quote.tier_rank))?);
             let audit_id = new_id();
             let batch = vec![
                 self.time_guard(
-                    "EXISTS (SELECT 1 FROM billing_plan
-                       WHERE product=?2 AND owner_kind=?3 AND plan_id=?5
-                         AND current_version=?6 AND sale_status='ON_SALE')
-                     AND NOT EXISTS (SELECT 1 FROM billing_order_service_period
-                       WHERE product=?2 AND owner_kind=?3 AND owner_id=?4 AND revoked_at IS NULL
-                         AND ends_at > now AND plan_id != ?5)",
+                    "EXISTS (SELECT 1 FROM billing_plan b
+                       JOIN billing_plan_version v ON v.plan_id=b.plan_id AND v.plan_version=b.current_version
+                       WHERE b.product=?2 AND b.owner_kind=?3 AND b.plan_id=?5
+                         AND b.current_version=?6 AND v.tier_rank=?7 AND b.sale_status='ON_SALE')
+                     AND NOT EXISTS (SELECT 1 FROM billing_order_service_period p
+                       JOIN billing_order o ON o.id=p.order_id
+                       JOIN billing_plan_version bp ON bp.plan_id=o.plan_id AND bp.plan_version=o.plan_version
+                       WHERE p.product=?2 AND p.owner_kind=?3 AND p.owner_id=?4
+                         AND p.revoked_at IS NULL AND o.status='PAID' AND p.ends_at > now
+                         AND (p.starts_at > now OR bp.tier_rank > ?7
+                              OR (o.plan_id != ?5 AND bp.tier_rank = ?7)))",
                     &values,
                 )?,
                 order.insert(self.db)?,
@@ -293,7 +300,12 @@ impl<'a> Orders<'a> {
         if let Some(reply) = write.replay(self.db, self.now).await? {
             return Ok(reply);
         }
-        catalog::find_quote(self.db, subject.product, subject.owner.kind, &body.plan_id).await?;
+        let quote =
+            catalog::find_quote(self.db, subject.product, subject.owner.kind, &body.plan_id)
+                .await?;
+        let timeline = Timeline::load(self.db, subject, now).await?;
+        timeline.require_available_period()?;
+        timeline.require_order_tier(&quote.plan_id, quote.tier_rank)?;
         Err(ApiError::VERSION_CONFLICT)
     }
 

@@ -15,14 +15,16 @@ const tables = [
   'billing_reconciliation_diff',
 ]
 
-function database(t: TestContext, through = '0004') {
+function database(t: TestContext, through: string | null = '0004') {
   const db = new DatabaseSync(':memory:')
   t.after(() => db.close())
   db.exec('PRAGMA foreign_keys = ON')
   for (const file of readdirSync(migrations)
     .filter((file) => file.endsWith('.sql'))
     .sort()) {
-    if (file.slice(0, 4) <= through) db.exec(readFileSync(new URL(file, migrations), 'utf8'))
+    if (through === null || file.slice(0, 4) <= through) {
+      db.exec(readFileSync(new URL(file, migrations), 'utf8'))
+    }
   }
   return db
 }
@@ -166,9 +168,11 @@ const procurement = {
   created_at: 101,
 }
 
-test('0004 creates seven STRICT tables required by readiness', (t) => {
+test('0004 creates seven STRICT tables', (t) => {
   const db = database(t, '0003')
-  assert.throws(() => db.prepare(readiness).get(), /no such table/)
+  for (const name of tables) {
+    assert.throws(() => db.prepare(`SELECT 1 FROM ${name}`), /no such table/)
+  }
   db.exec(readFileSync(new URL('0004_ai_token_billing.sql', migrations), 'utf8'))
   for (const name of tables) {
     assert.equal(
@@ -176,6 +180,18 @@ test('0004 creates seven STRICT tables required by readiness', (t) => {
       1,
     )
   }
+})
+
+test('readiness requires the plan tier column even with an empty catalog', (t) => {
+  const db = database(t, '0006')
+  assert.throws(() => db.prepare(readiness).get(), /no such column: tier_rank/)
+  db.exec(readFileSync(new URL('0008_plan_tier_and_upgrade.sql', migrations), 'utf8'))
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM billing_plan').get()?.n, 0)
+  assert.equal(db.prepare(readiness).get()?.ok, 1)
+})
+
+test('full schema readiness requires all seven AI tables, indexes and triggers', (t) => {
+  const db = database(t, null)
   assert.equal(db.prepare(readiness).get()?.ok, 1)
   for (const name of tables) {
     db.exec('SAVEPOINT incomplete')

@@ -401,30 +401,35 @@ impl Orders<'_> {
                             }
                             return Err(ApiError::RENEWAL_ALREADY_PURCHASED);
                         }
-                        timeline.require_plan(&order.plan_id)?;
+                        let upgrade = timeline.is_upgrade(&order)?;
                         let first_credit = self.stage_payment(
                             &mut batch,
                             &mut order,
                             &record,
                             timeline.current.as_ref(),
+                            upgrade,
                             now,
                         )?;
                         if let Some((anchor, period)) = first_credit.as_ref() {
-                            let statements = prepare_paid_first_month(
-                                self.db,
-                                &CreditScope {
-                                    product: &product,
-                                    owner: &owner,
-                                },
-                                FirstMonthGrant {
-                                    order_id: &event.order_id,
-                                    anchor,
-                                    period,
-                                    monthly_credits: order.monthly_credits,
-                                    paid_at: now,
-                                    request_id,
-                                },
-                            )?;
+                            let credit_scope = CreditScope {
+                                product: &product,
+                                owner: &owner,
+                            };
+                            let grant = FirstMonthGrant {
+                                order_id: &event.order_id,
+                                anchor,
+                                period,
+                                monthly_credits: order.monthly_credits,
+                                paid_at: now,
+                                request_id,
+                            };
+                            let statements = if upgrade {
+                                grant
+                                    .prepare_upgrade(self.db, &credit_scope, events)
+                                    .await?
+                            } else {
+                                prepare_paid_first_month(self.db, &credit_scope, grant)?
+                            };
                             if !statements.is_empty() {
                                 granted = Some(order.monthly_credits);
                             }

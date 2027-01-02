@@ -53,11 +53,13 @@ test('Auth and Work share catalog, subscriptions, balance, ledger, orders and re
     'orders',
   ]) {
     const web = await call(path, false)
-    const work = await call(path, true)
     assert.equal(web.status, 200, path)
+    const { data: webData } = await web.json()
+    const work = await call(path, true)
     assert.equal(work.status, 200, path)
     const { data } = await work.json()
-    assert.deepEqual(data, (await web.json()).data)
+    assert.deepEqual(data, webData)
+    if (path === 'catalog/plans') assert.equal(data.items[0].tierRank, 1)
     if (path === 'orders') assert.equal(data.items.length, 1)
   }
   const spoof = await runtime.dispatchFetch(url('orders'), {

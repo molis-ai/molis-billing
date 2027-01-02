@@ -454,6 +454,12 @@ test('overview computes the 500 yuan sample, annual amortization, statements, re
     )
     .run()
 
+  assert.equal(
+    (await call('/api/v1/catalog/plans', 200, { method: 'GET' })).items.find(
+      (plan) => plan.planId === 'work-personal-pro',
+    ).tierRank,
+    2,
+  )
   const { order } = await buy('work-finance-500', baseTime, 'finance500')
   assert.equal(order.amountMinor, '50000')
   assert.equal(order.aiRevenueMinor, '50000')
@@ -690,6 +696,148 @@ test('overview computes the 500 yuan sample, annual amortization, statements, re
   assert.equal(emptyOverview.totalCostMicroCny, '0')
   assert.equal(emptyOverview.grossMarginBps, null)
   assert.deepEqual(emptyOverview.missingProviders, [])
+})
+
+// The credit refresh is at Shanghai midnight, including the year crossing.
+// Expected amounts are in fen for a 190 yuan year followed by a 69 yuan month.
+for (const [label, index, offset, expectedGross, expectedAi] of [
+  ['before refresh', 1, -1, 25900, 5500],
+  ['revoked at refresh', 1, 0, 24317, 5000],
+  ['after refresh', 1, 1, 24317, 5500],
+  ['sixth month', 5, 1, 17985, 5500],
+  ['eleventh month', 10, 1, 10070, 5500],
+  ['last month', 11, 1, 8487, 5500],
+] as const) {
+  test('annual upgrade revenue closes once: ' + label, async (t) => {
+    const { buy, call, adminCall, nextKey, cleanup } = await setup(t)
+    const boundary = (i: number) => Date.UTC(2026, 11 + i, 1, -8)
+    const start = boundary(0)
+    const cut = boundary(index) + offset
+    const { order } = await buy('work-personal-sync', start, 'old', 'YEAR')
+    const elapsed = offset < 0 ? index - 1 : index
+    for (let i = 1; i < index; i++) await cleanup(boundary(i))
+    const { paid } = await buy('work-personal-pro', cut, 'upgrade')
+    assert.equal(paid.paidAt, cut)
+    await call('/api/v1/orders/' + paid.id + '/mock-pay', 200, {
+      at: cut + 1,
+      key: nextKey('confirm-again'),
+      body: {},
+    })
+    const at = boundary(14)
+    await cleanup(at)
+    const report = (i: number) =>
+      adminCall(
+        'GET',
+        '/overview?month=' + new Date(boundary(i) + 8 * 3600000).toISOString().slice(0, 7),
+        200,
+        { at },
+      )
+    const current = await report(elapsed)
+    const fee = elapsed === 0 ? 155 : 41
+    assert.deepEqual(current.revenue, {
+      grossRevenueMinor: String(expectedGross),
+      aiRevenueMinor: String(expectedAi),
+      refundMinor: '0',
+      paymentFeeMinor: String(fee),
+      netRevenueMinor: String(expectedGross - fee),
+    })
+    assert.equal(current.grossRevenueMinor, current.revenue.grossRevenueMinor)
+    assert.equal(current.aiRevenueMinor, current.revenue.aiRevenueMinor)
+    assert.equal(current.netProfitMicroCny, String((expectedGross - fee) * 10000))
+    assert.equal(current.grossMarginBps, 10000)
+    assert.deepEqual((await report(elapsed)).revenue, current.revenue)
+    let gross = expectedGross
+    for (let i = 0; i < elapsed; i++) {
+      const previous = await report(i)
+      assert.equal(previous.revenue.grossRevenueMinor, '1583')
+      gross += Number(previous.revenue.grossRevenueMinor)
+    }
+    assert.equal(gross, 25900)
+    assert.equal((await report(elapsed + 1)).revenue.grossRevenueMinor, '0')
+    const detail = await adminCall('GET', '/orders/' + order.id, 200, { at })
+    assert.deepEqual(detail.revenue.periodRevenueMinor, [...Array(11).fill('1583'), '1587'])
+    assert.equal(detail.creditPeriods.length, elapsed + 1)
+    assert.equal(
+      detail.creditPeriods.filter((p: { status: string }) => p.status === 'REVOKED').length,
+      offset === 0 ? 1 : 0,
+    )
+  })
+}
+
+test('annual upgrade revenue posts in the payment month and keeps the new annual schedule', async (t) => {
+  const { buy, call, adminCall, nextKey, cleanup } = await setup(t)
+  const start = Date.UTC(2026, 11, 31, 14)
+  const cut = start + 3 * 3600000
+  await buy('work-personal-sync', start, 'old', 'YEAR')
+  const read = (month: string) => adminCall('GET', '/overview?month=' + month, 200, { at: cut })
+  const dec = await read('2026-12')
+  const pending = await call('/api/v1/orders', 201, {
+    at: cut - 1,
+    key: nextKey('create'),
+    body: { planId: 'work-personal-pro', interval: 'YEAR' },
+  })
+  const payment = '/api/v1/orders/' + pending.id + '/mock-pay'
+  assert.equal((await read('2027-01')).hasData, false)
+  await call(payment, 503, {
+    at: cut,
+    key: nextKey('rollback'),
+    body: {},
+    headers: { 'X-Test-Fail-After-Grant': '1' },
+  })
+  assert.equal((await read('2027-01')).hasData, false)
+  await call(payment, 200, { at: cut, key: nextKey('paid'), body: {} })
+  assert.deepEqual((await read('2026-12')).revenue, dec.revenue)
+  assert.equal(dec.revenue.grossRevenueMinor, '1583')
+  const jan = await read('2027-01')
+  assert.deepEqual(jan.revenue, {
+    grossRevenueMinor: '23167',
+    aiRevenueMinor: '5000',
+    refundMinor: '0',
+    paymentFeeMinor: '414',
+    netRevenueMinor: '22753',
+  })
+  const at = Date.UTC(2027, 1, 5)
+  await cleanup(at)
+  const feb = await adminCall('GET', '/overview?month=2027-02', 200, { at })
+  assert.equal(feb.revenue.grossRevenueMinor, '5750')
+  assert.equal(feb.revenue.aiRevenueMinor, '5000')
+})
+
+test('annual upgrade revenue ignores expired team checkouts and concurrent replays', async (t) => {
+  const { call, adminCall, nextKey } = await setup(t)
+  const scope = '?ownerKind=TENANT&ownerId=annual-closeout-team'
+  const order = (planId: string, interval: string, at: number) =>
+    call('/api/v1/orders' + scope, 201, {
+      at,
+      key: nextKey('team-order'),
+      body: { planId, interval },
+    })
+  const pay = (id: string, at: number, status = 200) =>
+    call('/api/v1/orders/' + id + '/mock-pay' + scope, status, {
+      at,
+      key: nextKey('team-pay'),
+      body: {},
+    })
+  const read = (at: number) => adminCall('GET', '/overview?month=2027-01', 200, { at })
+  const first = await order('work-team-starter', 'YEAR', baseTime)
+  await pay(first.id, baseTime)
+  const stale = await order('work-team-growth', 'MONTH', baseTime + 1)
+  const deadline = stale.paymentExpiresAt
+  await pay(stale.id, deadline, 409)
+  const before = await read(deadline)
+  assert.equal(before.revenue.grossRevenueMinor, '16583')
+  assert.equal(before.revenue.aiRevenueMinor, '15000')
+  const upgrade = await order('work-team-growth', 'MONTH', deadline + 1)
+  const cut = deadline + 2
+  const replies = await Promise.all([pay(upgrade.id, cut), pay(upgrade.id, cut)])
+  assert.deepEqual(replies[0], replies[1])
+  assert.deepEqual((await read(cut)).revenue, {
+    grossRevenueMinor: '248900',
+    aiRevenueMinor: '55000',
+    refundMinor: '0',
+    paymentFeeMinor: '1493',
+    netRevenueMinor: '247407',
+  })
 })
 
 test('annual orders amortize over twelve Shanghai months, refunds and negative revenue stay explicit', async (t) => {
