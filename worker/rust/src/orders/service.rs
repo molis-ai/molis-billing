@@ -213,13 +213,17 @@ impl<'a> Orders<'a> {
             return Err(ApiError::INVALID_REQUEST);
         }
         let zone = calendar::validate_time_zone(body.billing_time_zone.as_deref())?;
+        let mut terms = json!({"interval": body.interval, "billingTimeZone": zone});
+        if body.cloud_history_disclosure_accepted {
+            terms["cloudHistoryDisclosureAccepted"] = json!(true);
+        }
         let write = UserWrite::new(
             subject,
             user,
             "billing.order.create",
             &key,
             &body.plan_id,
-            &json!({"interval": body.interval, "billingTimeZone": zone}),
+            &terms,
         );
         let mut now = self.now;
         for _ in 0..MAX_ATTEMPTS {
@@ -266,7 +270,7 @@ impl<'a> Orders<'a> {
                               OR (o.plan_id != ?5 AND bp.tier_rank = ?7)))",
                     &values,
                 )?,
-                order.insert(self.db)?,
+                order.insert(self.db, body.cloud_history_disclosure_accepted)?,
                 Audit {
                     id: &audit_id,
                     calling_service: write.key.calling_service,
@@ -395,6 +399,8 @@ struct CreateOrder {
     plan_id: String,
     interval: Interval,
     billing_time_zone: Option<String>,
+    #[serde(default)]
+    cloud_history_disclosure_accepted: bool,
 }
 
 pub(super) struct UserWrite<'a> {

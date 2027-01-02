@@ -168,16 +168,20 @@ impl Order {
         })
     }
 
-    pub(crate) fn insert(&self, db: &D1Database) -> ApiResult<D1PreparedStatement> {
+    pub(crate) fn insert(
+        &self,
+        db: &D1Database,
+        disclosed: bool,
+    ) -> ApiResult<D1PreparedStatement> {
         prepare(db, "INSERT INTO billing_order
             (id, product, owner_kind, owner_id, actor_user_id, plan_id, plan_version, interval,
-             currency, amount_minor, monthly_credits, ai_revenue_minor, billing_time_zone, status, created_at, payment_expires_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS INTEGER), CAST(? AS INTEGER), CAST(? AS INTEGER), ?, 'PENDING_PAYMENT', ?, ?)", &[
+             currency, amount_minor, monthly_credits, ai_revenue_minor, billing_time_zone, status, created_at, payment_expires_at, cloud_history_disclosed)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS INTEGER), CAST(? AS INTEGER), CAST(? AS INTEGER), ?, 'PENDING_PAYMENT', ?, ?, ?)", &[
             self.id.as_str().into(), self.product.as_str().into(), self.owner_kind.as_str().into(),
             self.owner_id.as_str().into(), self.actor_user_id.as_str().into(), self.plan_id.as_str().into(),
             integer(self.plan_version)?, self.interval.as_str().into(), self.currency.as_str().into(),
             decimal(self.amount_minor), decimal(self.monthly_credits), decimal(self.ai_revenue_minor), self.billing_time_zone.as_str().into(),
-            integer(self.created_at)?, integer(self.payment_expires_at)?,
+            integer(self.created_at)?, integer(self.payment_expires_at)?, integer(i64::from(disclosed))?,
         ])
     }
 

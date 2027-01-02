@@ -189,6 +189,8 @@ test('readiness requires both plan tier and AI termination columns even with an 
   assert.throws(() => db.prepare(readiness).get(), /termination_reason/)
   db.exec(readFileSync(new URL('0009_ai_termination_and_audit.sql', migrations), 'utf8'))
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM billing_plan').get()?.n, 0)
+  assert.equal(db.prepare(readiness).get()?.ok, 0)
+  db.exec(readFileSync(new URL('0010_cloud_lifecycle.sql', migrations), 'utf8'))
   assert.equal(db.prepare(readiness).get()?.ok, 1)
 })
 
