@@ -9,7 +9,7 @@
   "test": {
     "workerName": "molis-billing-test",
     "authWorkerName": "molis-auth-test",
-    "databaseName": "molis-billing-test",
+    "databaseName": "molis-billing-p0-test-270102",
     "billingOrigin": "https://billing.test.molis.ai",
     "authOrigin": "https://auth.test.molis.ai",
     "environmentId": "billing-test"
