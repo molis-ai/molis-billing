@@ -96,6 +96,31 @@ async function setup(t: TestContext) {
   return { db, call, notify }
 }
 
+async function assertPersonalPeriod(
+  call: Awaited<ReturnType<typeof setup>>['call'],
+  planId: string,
+  storageLimitBytes: string,
+  historyRetentionDays: string,
+) {
+  const scope = '?product=WORK&ownerKind=USER&ownerId=' + owner.id
+  const check = '/api/v1/entitlements/check' + scope
+  const expected = {
+    syncEnabled: historyRetentionDays !== '0',
+    storageLimitBytes,
+    historyRetentionDays,
+    seatLimit: null,
+  }
+  const { currentPeriod } = await call('/api/v1/subscriptions' + scope)
+  assert.equal(currentPeriod.planId, planId)
+  assert.equal(currentPeriod.planVersion, 1)
+  assert.deepEqual(currentPeriod.entitlements, expected)
+  const access = await call(check, 200, {})
+  assert.equal(access.active, true)
+  assert.equal(access.planVersion, 1)
+  assert.deepEqual(access.entitlements, expected)
+  assert.equal((await call(check, 200, {}, 'read', currentPeriod.endsAt)).entitlements, null)
+}
+
 test('catalog face values, purchase snapshot and twelve full grants survive annual allocation', async (t) => {
   const { call, db } = await setup(t)
   const quotes = [
@@ -103,11 +128,11 @@ test('catalog face values, purchase snapshot and twelve full grants survive annu
     ...(await call('/api/v1/catalog/plans?ownerKind=TENANT&ownerId=team')).items,
   ]
   assert.equal(quotes.length, 4)
-  for (const [id, price, units, ai] of [
-    ['work-personal-sync', '1900', '5000000000', '500'],
-    ['work-personal-pro', '6900', '50000000000', '5000'],
-    ['work-team-starter', '19900', '150000000000', '15000'],
-    ['work-team-growth', '49900', '400000000000', '40000'],
+  for (const [id, price, units, ai, bytes, days] of [
+    ['work-personal-sync', '1900', '5000000000', '500', '5368709120', '30'],
+    ['work-personal-pro', '6900', '50000000000', '5000', '21474836480', '90'],
+    ['work-team-starter', '19900', '150000000000', '15000', '53687091200', '180'],
+    ['work-team-growth', '49900', '400000000000', '40000', '214748364800', '365'],
   ]) {
     const plan = quotes.find((p) => p.planId === id)
     assert.deepEqual(
@@ -115,8 +140,10 @@ test('catalog face values, purchase snapshot and twelve full grants survive annu
       [price, price + '0', units, ai],
     )
     assert.equal(BigInt(units), BigInt(ai) * 10_000_000n)
-    assert.equal(typeof plan.entitlements.storageLimitBytes, 'string')
-    assert.equal(typeof plan.entitlements.historyRetentionDays, 'string')
+    assert.equal(plan.planVersion, 1)
+    assert.equal(plan.entitlements.syncEnabled, true)
+    assert.equal(plan.entitlements.storageLimitBytes, bytes)
+    assert.equal(plan.entitlements.historyRetentionDays, days)
     if (id.startsWith('work-team')) assert.equal(typeof plan.entitlements.seatLimit, 'string')
     else assert.equal(plan.entitlements.seatLimit, null)
   }
@@ -131,6 +158,7 @@ test('catalog face values, purchase snapshot and twelve full grants survive annu
     ['19000', '5000000000', '500'],
   )
   await call('/api/v1/orders/' + order.id + '/mock-pay', 200, {}, 'pay')
+  await assertPersonalPeriod(call, 'work-personal-sync', '5368709120', '30')
   const events = (await call('/internal/v1/audit-events')).items
   const details = events.find((e) => e.operation === 'billing.order.create').details
   assert.deepEqual(details.periodRevenueMinor, [...Array(11).fill('1583'), '1587'])
@@ -178,6 +206,7 @@ test('archived direct usage excludes expired reservations exactly at the SQLite 
   await addPrecisionPlan(db, max)
   const order = await call('/api/v1/orders', 201, { planId: 'precision', interval: 'MONTH' }, 'buy')
   const paid = await call('/api/v1/orders/' + order.id + '/mock-pay', 200, {}, 'pay')
+  await assertPersonalPeriod(call, 'precision', '0', '0')
   const end = paid.servicePeriod.endsAt
   const held = await call(
     credits + '/holds',

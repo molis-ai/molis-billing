@@ -158,6 +158,7 @@ test('private seats enforce plan capacity, visibility, reconciliation, and publi
       idempotency = 'seat-' + ++key,
       publicEntry = false,
       at = now,
+      raw = false,
     }: {
       body?: object
       actor?: string
@@ -165,6 +166,7 @@ test('private seats enforce plan capacity, visibility, reconciliation, and publi
       idempotency?: string
       publicEntry?: boolean
       at?: number
+      raw?: boolean
     } = {},
   ) {
     const headers = {
@@ -178,7 +180,7 @@ test('private seats enforce plan capacity, visibility, reconciliation, and publi
     const response = await (publicEntry
       ? runtime.dispatchFetch(target, options)
       : caller.fetch(target, options))
-    const json = await response.json()
+    const json = raw ? JSON.parse(await response.text()) : await response.json()
     assert.equal(response.status, status, JSON.stringify(json))
     return response.ok ? json.data : json.error.code
   }
@@ -236,6 +238,21 @@ test('private seats enforce plan capacity, visibility, reconciliation, and publi
   assert.equal(periods.futurePeriod.planVersion, 2)
   assert.equal(periods.futurePeriod.entitlements.seatLimit, 15)
 
+  const nextResources = {
+    syncEnabled: true,
+    storageLimitBytes: '107374182400',
+    historyRetentionDays: '365',
+    seatLimit: '15',
+  }
+  const rawPeriods = await call('/subscriptions', 200, { raw: true })
+  assert.deepEqual(rawPeriods.futurePeriod.entitlements, nextResources)
+  assert.deepEqual(rawPeriods.currentPeriod.entitlements, {
+    syncEnabled: true,
+    storageLimitBytes: '53687091200',
+    historyRetentionDays: '180',
+    seatLimit: '5',
+  })
+
   assert.equal((await entitlement('owner')).seatAssigned, false)
   assert.equal((await entitlement('owner')).entitlements, null)
 
@@ -262,6 +279,21 @@ test('private seats enforce plan capacity, visibility, reconciliation, and publi
   assert.equal(ownerAccess.planVersion, 1)
   assert.deepEqual(ownerAccess.entitlements, resources)
   assert.deepEqual(productScopes, ['ANY', 'ANY', 'ANY'])
+
+  const checkAt = (at: number) =>
+    call('/entitlements/check', 200, {
+      scope: team + '&product=WORK',
+      body: {},
+      publicEntry: true,
+      raw: true,
+      at,
+    })
+  const beforeRenewal = await checkAt(periods.futurePeriod.startsAt - 1)
+  assert.equal(beforeRenewal.planVersion, 1)
+  assert.deepEqual(beforeRenewal.entitlements, rawPeriods.currentPeriod.entitlements)
+  const renewed = await checkAt(periods.futurePeriod.startsAt)
+  assert.equal(renewed.planVersion, 2)
+  assert.deepEqual(renewed.entitlements, nextResources)
 
   for (const id of ['member-a', 'member-b', 'member-c']) await assign(id, 201)
   const lastTwo = await Promise.allSettled([
