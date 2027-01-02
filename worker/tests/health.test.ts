@@ -35,7 +35,7 @@ test('readiness probes the isolated D1 database', async () => {
   assert.deepEqual(await response.json(), { data: { status: 'READY', database: 'UP' } })
 })
 
-test('readiness requires the single baseline on isolated D1', async (context) => {
+test('readiness requires seat identity and schema guards on isolated D1', async (context) => {
   const worker = startLocalRuntime()
   context.after(() => worker.dispose())
   const db = await worker.getD1Database('DB', 'billing')
@@ -45,10 +45,16 @@ test('readiness requires the single baseline on isolated D1', async (context) =>
   assert.equal((await empty.json()).error.code, 'NOT_READY')
   await applySchema(db)
   assert.equal((await probe()).status, 200)
+  await db.prepare('ALTER TABLE billing_team_seat RENAME COLUMN membership_id TO old_id').run()
+  assert.equal((await probe()).status, 503)
+  await db.prepare('ALTER TABLE billing_team_seat RENAME COLUMN old_id TO membership_id').run()
+  assert.equal((await probe()).status, 200)
   await db.prepare('DROP INDEX billing_team_seat_tenant_active').run()
   const partial = await probe()
   assert.equal(partial.status, 503)
   assert.equal((await partial.json()).error.code, 'NOT_READY')
+  await db.prepare('CREATE INDEX billing_team_seat_tenant_active ON billing_order(id)').run()
+  assert.equal((await probe()).status, 503)
 })
 
 test('a missing D1 binding fails readiness while the Worker stays healthy', async (context) => {

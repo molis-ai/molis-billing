@@ -182,16 +182,20 @@ test('0004 creates seven STRICT tables', (t) => {
   }
 })
 
-test('readiness requires both plan tier and AI termination columns even with an empty catalog', (t) => {
+test('readiness requires the full migration chain but accepts an empty catalog', (t) => {
   const db = database(t, '0007')
-  assert.throws(() => db.prepare(readiness).get(), /no such column: tier_rank/)
-  db.exec(readFileSync(new URL('0008_plan_tier_and_upgrade.sql', migrations), 'utf8'))
-  assert.throws(() => db.prepare(readiness).get(), /termination_reason/)
-  db.exec(readFileSync(new URL('0009_ai_termination_and_audit.sql', migrations), 'utf8'))
+  for (const file of [
+    '0008_plan_tier_and_upgrade.sql',
+    '0009_ai_termination_and_audit.sql',
+    '0010_cloud_lifecycle.sql',
+  ]) {
+    assert.throws(() => db.prepare(readiness).get(), /no such table|no such column/)
+    db.exec(readFileSync(new URL(file, migrations), 'utf8'))
+  }
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM billing_plan').get()?.n, 0)
-  assert.equal(db.prepare(readiness).get()?.ok, 0)
-  db.exec(readFileSync(new URL('0010_cloud_lifecycle.sql', migrations), 'utf8'))
   assert.equal(db.prepare(readiness).get()?.ok, 1)
+  db.exec('ALTER TABLE billing_plan_version DROP COLUMN tier_rank')
+  assert.throws(() => db.prepare(readiness).get(), /no such column: tier_rank/)
 })
 
 test('readiness rejects an incomplete metering rollout', (t) => {
@@ -220,7 +224,63 @@ test('readiness rejects an incomplete metering rollout', (t) => {
   }
 })
 
-test('full schema readiness requires all seven AI tables, indexes and triggers', (t) => {
+test('readiness detects missing task, seat and lifecycle fields even on empty tables', (t) => {
+  const db = database(t, null)
+  const columns = {
+    billing_credit_hold: ['billing_task_id', 'task_type', 'call_type', 'task_detail'],
+    billing_team_seat: ['membership_id'],
+    billing_order: ['cloud_history_disclosed'],
+    billing_cloud_cleanup_claim: [
+      'product',
+      'owner_kind',
+      'owner_id',
+      'ended_at',
+      'claim_id',
+      'claim_until',
+    ],
+    billing_seat_capacity_reset: [
+      'order_id',
+      'seat_id',
+      'product',
+      'tenant_id',
+      'user_id',
+      'membership_id',
+      'seat_version',
+      'assigned_by',
+      'assigned_at',
+      'reset_at',
+    ],
+  }
+  for (const [table, fields] of Object.entries(columns)) {
+    for (const field of fields) {
+      db.exec('SAVEPOINT incomplete')
+      // Rename keeps dependent triggers and indexes present, isolating the missing column.
+      db.exec(`ALTER TABLE ${table} RENAME COLUMN ${field} TO missing_column`)
+      assert.throws(() => db.prepare(readiness).get(), /no such column/, `${table}.${field}`)
+      db.exec('ROLLBACK TO incomplete; RELEASE incomplete')
+      assert.equal(db.prepare(readiness).get()?.ok, 1)
+    }
+  }
+})
+
+test('readiness rejects missing named billing indexes and triggers', (t) => {
+  const db = database(t, null)
+  const objects = db
+    .prepare(
+      "SELECT type,name FROM sqlite_schema WHERE type IN ('trigger','index') AND name GLOB 'billing_*'",
+    )
+    .all()
+  assert.ok(objects.length)
+  for (const { type, name } of objects) {
+    db.exec('SAVEPOINT incomplete')
+    db.exec(`DROP ${type} ${name}`)
+    assert.equal(db.prepare(readiness).get()?.ok, 0, String(name))
+    db.exec('ROLLBACK TO incomplete; RELEASE incomplete')
+    assert.equal(db.prepare(readiness).get()?.ok, 1)
+  }
+})
+
+test('full schema readiness requires all seven AI tables', (t) => {
   const db = database(t, null)
   assert.equal(db.prepare(readiness).get()?.ok, 1)
   for (const name of tables) {
@@ -229,28 +289,6 @@ test('full schema readiness requires all seven AI tables, indexes and triggers',
     assert.throws(() => db.prepare(readiness).get(), /no such table/)
     db.exec('ROLLBACK TO incomplete; RELEASE incomplete')
   }
-  db.exec('SAVEPOINT incomplete')
-  db.exec('DROP INDEX billing_reconciliation_refund_ledger_unique')
-  assert.equal(db.prepare(readiness).get()?.ok, 0)
-  db.exec('ROLLBACK TO incomplete; RELEASE incomplete')
-  for (const trigger of [
-    'billing_reconciliation_refund_insert',
-    'billing_reconciliation_refund_update',
-    'billing_reconciliation_refund_no_delete',
-    'billing_reconciliation_refund_no_replace',
-    'billing_ai_procurement_refund_limit_update',
-    'billing_ai_procurement_refund_limit_insert',
-    'billing_ai_procurement_refund_guard_update',
-    'billing_ai_procurement_refund_guard_insert',
-    'billing_ai_procurement_billed_units_no_increase',
-  ]) {
-    db.exec('SAVEPOINT incomplete')
-    db.exec(`DROP TRIGGER ${trigger}`)
-    assert.equal(db.prepare(readiness).get()?.ok, 0)
-    db.exec('ROLLBACK TO incomplete; RELEASE incomplete')
-  }
-  db.exec('DROP INDEX billing_ai_procurement_page')
-  assert.equal(db.prepare(readiness).get()?.ok, 0)
 })
 
 test('purchase revenue is captured from the immutable plan version for both intervals', (t) => {
