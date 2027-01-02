@@ -73,7 +73,11 @@ test('steady-state requests use one D1 snapshot and one batch per mutation', asy
           data: {
             tenantId: input.tenantId,
             tenantStatus: 'ACTIVE',
-            activeMembers: input.userIds.map((userId: string) => ({ userId })),
+            activeMembers: input.userIds.map((userId: string) => ({
+              userId,
+              membershipId: 'member-' + userId,
+              role: 'MEMBER',
+            })),
           },
         })
       }

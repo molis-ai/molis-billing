@@ -9,7 +9,7 @@ use crate::{
     core::calendar::{self, Interval},
     core::http::{ApiError, ApiReply, ApiResult, generated_id as new_id, valid_id},
     core::idempotency::{self, Audit, RECEIPT_TTL_MS, Receipt, ReceiptKey, Success},
-    core::identity::{Owner, OwnerKind, VerifiedUser},
+    core::identity::{Owner, OwnerKind, VerifiedUser, require_active_tenant_member},
     core::logging::RequestEvents,
     core::pagination::Page,
     core::storage::{self, CommitFailure, db_result, integer, prepare},
@@ -65,7 +65,10 @@ impl<'a> Orders<'a> {
         };
         match route {
             Route::Subscription => self.subscription(subject, user).await.map(ApiReply::ok),
-            Route::Entitlement => self.entitlement(subject, user).await.map(ApiReply::ok),
+            Route::Entitlement => self
+                .entitlement(subject, user, env, events.id)
+                .await
+                .map(ApiReply::ok),
             Route::ListOrders => self.list(subject, &request).await.map(ApiReply::ok),
             Route::GetOrder(id) => self.get(subject, id).await.map(ApiReply::ok),
             Route::CreateOrder => self.create(subject, user, &mut request, events).await,
@@ -144,13 +147,28 @@ impl<'a> Orders<'a> {
         }))
     }
 
-    async fn entitlement(self, subject: Subject<'_>, user: &VerifiedUser) -> ApiResult<Value> {
+    async fn entitlement(
+        self,
+        subject: Subject<'_>,
+        user: &VerifiedUser,
+        env: &Env,
+        request_id: &str,
+    ) -> ApiResult<Value> {
         let (current, assigned) = if subject.owner.kind == OwnerKind::Tenant {
+            let membership_id =
+                require_active_tenant_member(env, &subject.owner.id, &user.user_id, request_id)
+                    .await?;
             let [timeline, seat] = storage::batch_read(
                 self.db,
                 [
                     Timeline::read(self.db, &subject.bind(), self.now)?,
-                    seat_probe(self.db, subject.product, &subject.owner.id, &user.user_id)?,
+                    seat_probe(
+                        self.db,
+                        subject.product,
+                        &subject.owner.id,
+                        &user.user_id,
+                        &membership_id,
+                    )?,
                 ],
             )
             .await?;

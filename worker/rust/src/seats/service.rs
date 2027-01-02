@@ -1,6 +1,6 @@
 //! Seat reads, authorization, reconciliation, and idempotent admin mutations.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -82,7 +82,7 @@ impl Seats<'_> {
     // seat read retains the policy's self-only filter and never reaches it.
     async fn work_assignment(&self, target: &str) -> ApiResult<ApiReply> {
         let (seats, capacity) = self.read_snapshot(self.context.now).await?;
-        let (seats, _) = self.current_snapshot(seats, capacity, None).await?;
+        let (seats, _, _) = self.current_snapshot(seats, capacity, None).await?;
         let assignment = seats.iter().find(|row| row.user_id == target);
         Ok(ApiReply::ok(json!({
             "product": self.team.product, "ownerKind": "TENANT", "ownerId": self.team.tenant_id,
@@ -92,7 +92,7 @@ impl Seats<'_> {
 
     async fn summary(&self) -> ApiResult<ApiReply> {
         let (seats, capacity) = self.read_snapshot(self.context.now).await?;
-        let (seats, capacity) = self.current_snapshot(seats, capacity, None).await?;
+        let (seats, capacity, _) = self.current_snapshot(seats, capacity, None).await?;
         let used = seats.len();
         let assigned = seats.iter().any(|seat| seat.user_id == self.user.user_id);
         let items: Vec<_> = seats
@@ -120,9 +120,9 @@ impl Seats<'_> {
         mut seats: Vec<Seat>,
         mut capacity: Option<Capacity>,
         target: Option<&str>,
-    ) -> ApiResult<(Vec<Seat>, Option<Capacity>)> {
+    ) -> ApiResult<(Vec<Seat>, Option<Capacity>, Option<String>)> {
         if self.user.tenant_disabled() {
-            return Ok((seats, capacity));
+            return Ok((seats, capacity, None));
         }
         for attempt in 0..3 {
             let mut ids: Vec<_> = target.into_iter().collect();
@@ -130,30 +130,36 @@ impl Seats<'_> {
                 let user_id = seat.user_id.as_str();
                 (Some(user_id) != target).then_some(user_id)
             }));
-            let mut active = HashSet::new();
+            let mut active = HashMap::new();
+            let mut generations = HashSet::new();
             for chunk in ids.chunks(200) {
-                active.extend(
-                    active_tenant_members(
-                        self.context.env,
-                        self.team.tenant_id,
-                        chunk,
-                        self.context.request_id,
-                    )
-                    .await?,
-                );
+                let batch = active_tenant_members(
+                    self.context.env,
+                    self.team.tenant_id,
+                    chunk,
+                    self.context.request_id,
+                )
+                .await?;
+                for (user_id, membership_id) in batch {
+                    if !generations.insert(membership_id.clone())
+                        || active.insert(user_id, membership_id).is_some()
+                    {
+                        return Err(ApiError::AUTH_UNAVAILABLE);
+                    }
+                }
             }
             let departed: Vec<_> = seats
                 .iter()
-                .filter(|seat| !active.contains(&seat.user_id))
+                .filter(|seat| {
+                    seat.membership_id.is_none()
+                        || active.get(&seat.user_id) != seat.membership_id.as_ref()
+                })
                 .collect();
             if departed.is_empty() {
-                if target.is_some_and(|id| !active.contains(id)) {
-                    return Err(ApiError::NOT_FOUND);
-                }
-                return Ok((seats, capacity));
+                return Ok((seats, capacity, target.and_then(|id| active.remove(id))));
             }
             self.reconcile(&departed).await?;
-            if target.is_some_and(|id| !active.contains(id)) {
+            if target.is_some_and(|id| !active.contains_key(id)) {
                 return Err(ApiError::NOT_FOUND);
             }
             if attempt < 2 {
@@ -309,11 +315,14 @@ impl Seats<'_> {
         seats: Vec<Seat>,
         capacity: Option<Capacity>,
     ) -> ApiResult<(Vec<D1PreparedStatement>, ApiReply)> {
-        let (seats, capacity) = self.current_snapshot(seats, capacity, Some(target)).await?;
+        let (seats, capacity, membership) =
+            self.current_snapshot(seats, capacity, Some(target)).await?;
+        let membership_id = membership.ok_or(ApiError::NOT_FOUND)?;
         Self::check_capacity(&seats, target, capacity)?;
         let seat = Seat {
             seat_id: generated_id(),
             user_id: target.into(),
+            membership_id: Some(membership_id),
             assigned_by: self.user.user_id.clone(),
             assigned_at: self.context.now,
             version: 1,

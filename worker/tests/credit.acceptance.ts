@@ -91,9 +91,9 @@ async function testFixture(t: TestContext) {
     for (const actor of ['user-1', teammate]) {
       await db
         .prepare(
-          "INSERT INTO billing_team_seat(id,product,tenant_id,user_id,status,assigned_by,assigned_at) VALUES (?,'WORK',?,?,'ACTIVE','fixture',0)",
+          "INSERT INTO billing_team_seat(id,product,tenant_id,user_id,membership_id,status,assigned_by,assigned_at) VALUES (?,'WORK',?,?,?,'ACTIVE','fixture',0)",
         )
-        .bind(owner.id + '-' + actor, owner.id, actor)
+        .bind(owner.id + '-' + actor, owner.id, actor, 'member-' + actor)
         .run()
     }
   }
@@ -229,6 +229,46 @@ test('Disabled teams can finish an existing hold while reads and new usage prese
       "SELECT kind FROM billing_credit_ledger WHERE kind IN ('SETTLE','RELEASE') ORDER BY kind",
     ),
     [{ kind: 'RELEASE' }, { kind: 'SETTLE' }],
+  )
+})
+
+test('an old generation cannot consume or hold shared credits after immediate reentry', async (t) => {
+  const { call, buy, db } = await testFixture(t)
+  await buy('generation-team')
+  for (const prior of ['old-generation', null]) {
+    await db
+      .prepare(
+        "UPDATE billing_team_seat SET membership_id=? WHERE tenant_id=? AND user_id='user-1'",
+      )
+      .bind(prior, team.id)
+      .run()
+    const body = { ...usage('reentry', first), amount: 1 }
+    assert.equal(
+      (await call(internal + '/consume', first, body, 'consume-' + prior)).error.code,
+      'SEAT_REQUIRED',
+    )
+    assert.equal(
+      (
+        await call(
+          internal + '/holds',
+          first,
+          { ...body, expiresAt: first + 1000 },
+          'hold-' + prior,
+        )
+      ).error.code,
+      'SEAT_REQUIRED',
+    )
+  }
+  assert.equal(
+    (
+      await call(
+        internal + '/consume',
+        first,
+        { ...usage('other-member', first, { actorUserId: teammate }), amount: 1 },
+        'other-member',
+      )
+    ).status,
+    200,
   )
 })
 
