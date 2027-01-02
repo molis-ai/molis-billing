@@ -60,6 +60,7 @@ function procurement(
     model: 'molis/deepseek-flash',
     upstreamRequestId: 'upstream-' + attemptId,
     pricingVersion: 'v2026.12',
+    terminationReason: 'NORMAL_COMPLETE',
     usageSource: 'OFFICIAL',
     attribution: 'USER',
     estimatedInputTokens: '100000',
@@ -179,6 +180,11 @@ async function setup(t: TestContext) {
     procurementOverrides?: Record<string, unknown>
   }) {
     const owner = input.owner ?? user
+    // Refund threshold vectors need an exact billed amount. Choose the first
+    // whole micro-CNY reaching it and cap the small remainder at the hold.
+    const cost = (BigInt(input.requested) + 1149n) / 1150n
+    const requested = cost * 1150n
+    const overrun = requested > BigInt(input.holdAmount)
     const holdAt = input.holdAt ?? input.at
     const hold = await call(credits + '/holds', 201, {
       at: holdAt,
@@ -191,8 +197,15 @@ async function setup(t: TestContext) {
       body: {
         ...usage(owner, input.referenceId, input.at),
         mode: 'CAP_TO_HOLD',
-        requestedUnits: input.requested,
-        procurement: procurement(input.attemptId, input.at, input.procurementOverrides),
+        requestedUnits: requested.toString(),
+        procurement: procurement(input.attemptId, input.at, {
+          inputHitTokens: (cost * 25n).toString(),
+          inputMissTokens: '0',
+          outputTokens: '0',
+          costMicroCny: cost.toString(),
+          ...(overrun ? { attribution: 'HOLD_OVERRUN', holdOverrunMicroCny: '1' } : {}),
+          ...input.procurementOverrides,
+        }),
       },
     })
   }

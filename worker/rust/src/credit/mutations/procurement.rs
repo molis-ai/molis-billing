@@ -13,6 +13,29 @@ use crate::core::{
 
 use super::types::{CLOCK_TOLERANCE_MS, INVALID, Usage};
 
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum TerminationReason {
+    NormalComplete,
+    UserAbort,
+    UpstreamError,
+    PlatformFault,
+    #[default]
+    Unknown,
+}
+
+impl TerminationReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::NormalComplete => "NORMAL_COMPLETE",
+            Self::UserAbort => "USER_ABORT",
+            Self::UpstreamError => "UPSTREAM_ERROR",
+            Self::PlatformFault => "PLATFORM_FAULT",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub(super) enum UsageSource {
@@ -63,6 +86,13 @@ pub(super) struct ProcurementRequest {
     pub(super) model: String,
     pub(super) upstream_request_id: Option<String>,
     pub(super) pricing_version: String,
+    #[serde(default)]
+    pub(super) termination_reason: TerminationReason,
+    pub(super) metering_status: Option<String>,
+    pub(super) usage_evidence: Option<String>,
+    pub(super) model_version: Option<String>,
+    pub(super) tokenizer_version: Option<String>,
+    pub(super) tokenizer_sha256: Option<String>,
     pub(super) usage_source: UsageSource,
     pub(super) attribution: Attribution,
     pub(super) estimated_input_tokens: Amount,
@@ -78,9 +108,93 @@ pub(super) struct ProcurementRequest {
 }
 
 impl ProcurementRequest {
+    fn status(&self) -> &'static str {
+        if self.termination_reason == TerminationReason::Unknown {
+            return "PENDING";
+        }
+        if self
+            .usage_evidence
+            .as_deref()
+            .is_some_and(|s| s.contains('T'))
+        {
+            return "ESTIMATED";
+        }
+        match self.usage_source {
+            UsageSource::Official => "CONFIRMED",
+            UsageSource::PartialOfficial => "PARTIAL",
+            UsageSource::Zero if self.attribution == Attribution::PlatformFault => {
+                match self.usage_evidence.as_deref() {
+                    Some("VVVV") => "CONFIRMED",
+                    Some(fields) if fields.contains('V') => "PARTIAL",
+                    _ => "PENDING",
+                }
+            }
+            UsageSource::Zero | UsageSource::FallbackEstimate => "PENDING",
+        }
+    }
+
+    fn valid_tokenizer(&self) -> bool {
+        let fields = self.usage_evidence.as_deref().unwrap_or_default();
+        if !fields.contains('T') {
+            return self.model_version.is_none()
+                && self.tokenizer_version.is_none()
+                && self.tokenizer_sha256.is_none();
+        }
+        let (version, revision, sha) = match self.model.as_str() {
+            "molis/deepseek-flash" => (
+                "DeepSeek-V4.1-Flash-1214",
+                "1589ebaad349c28fa53ee02584ff0b48c1728522",
+                "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+            ),
+            "molis/deepseek-v4-pro" => (
+                "DeepSeek-V4-Pro-0813",
+                "72e1d3230f6c080a530b0a1d46f8eb4602340597",
+                "8f9f37ca37fdc4f5fd36d5cf4d3b0e8392edb4e894fd10cc0d70b4957c8633cf",
+            ),
+            _ => return false,
+        };
+        let [prompt, hit, miss, output] = fields.as_bytes() else {
+            return false;
+        };
+        let source = if self.termination_reason == TerminationReason::PlatformFault {
+            UsageSource::Zero
+        } else if fields.contains('V') {
+            UsageSource::PartialOfficial
+        } else {
+            UsageSource::FallbackEstimate
+        };
+        self.termination_reason != TerminationReason::Unknown
+            && self.provider == "deepseek"
+            && self.model_version.as_deref() == Some(version)
+            && self.tokenizer_version.as_deref() == Some(revision)
+            && self.tokenizer_sha256.as_deref() == Some(sha)
+            && self.metering_status.as_deref() == Some("ESTIMATED")
+            && self.usage_source == source
+            && *hit != b'T'
+            && *miss != b'T'
+            && (*output != b'T' || self.output_tokens != Amount::ZERO)
+            && (*prompt != b'T'
+                || (fields.starts_with("TMM")
+                    && self.input_hit_tokens != Amount::ZERO
+                    && self.input_miss_tokens == Amount::ZERO))
+    }
+
     pub(super) fn validate_input(&self, usage: &Usage, now: i64) -> ApiResult<()> {
         let occurred_at = self.occurred_at.unwrap_or(usage.occurred_at);
-        if !valid_id(&self.attempt_id)
+        if self
+            .metering_status
+            .as_deref()
+            .is_some_and(|status| status != self.status())
+            || self.usage_evidence.as_deref().is_some_and(|fields| {
+                fields.len() != 4
+                    || !fields
+                        .bytes()
+                        .all(|v| matches!(v, b'V' | b'M' | b'I' | b'T'))
+                    || (self.usage_source == UsageSource::Official && fields != "VVVV")
+                    || (self.usage_source == UsageSource::PartialOfficial && !fields.contains('V'))
+            })
+            || !self.valid_tokenizer()
+            || !valid_id(&self.attempt_id)
             || !valid_id(&self.prompt_id)
             || !valid_id(&self.provider)
             || self
@@ -105,7 +219,58 @@ impl ProcurementRequest {
         Ok(())
     }
 
+    fn validate_charge(&self, requested: Amount) -> ApiResult<()> {
+        if self.status() == "PENDING"
+            || self.termination_reason == TerminationReason::PlatformFault
+            || self.cost_micro_cny == Amount::ZERO
+            || [
+                self.input_hit_tokens,
+                self.input_miss_tokens,
+                self.output_tokens,
+            ]
+            .iter()
+            .all(|v| *v == Amount::ZERO)
+        {
+            return Err(INVALID);
+        }
+        // Complete official records supply all counters. A partial report
+        // must identify each available field. Both use the same price check.
+        let fields = match (self.usage_source, self.usage_evidence.as_deref()) {
+            (UsageSource::Official, _) => "VVVV",
+            (UsageSource::PartialOfficial | UsageSource::FallbackEstimate, Some(fields)) => fields,
+            _ => return Err(INVALID),
+        };
+        let [prompt, hit, miss, output] = fields.as_bytes() else {
+            return Err(INVALID);
+        };
+        // A known total without cache detail can only use the hit rate.
+        let unsplit = matches!(*prompt, b'V' | b'T') && *miss != b'V' && *hit != b'V';
+        if (self.input_hit_tokens != Amount::ZERO && *hit != b'V' && !unsplit)
+            || (self.input_miss_tokens != Amount::ZERO && *miss != b'V')
+            || (self.output_tokens != Amount::ZERO && !matches!(*output, b'V' | b'T'))
+        {
+            return Err(INVALID);
+        }
+        let quote = pricing::MODELS
+            .iter()
+            .find(|rate| rate.model == self.model)
+            .and_then(|rate| {
+                rate.quote(
+                    self.input_hit_tokens,
+                    self.input_miss_tokens,
+                    self.output_tokens,
+                )
+            });
+        if quote != Some((self.cost_micro_cny.wide(), requested.wide())) {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_settlement(&self, requested: Amount, reserved: Amount) -> ApiResult<()> {
+        if requested != Amount::ZERO {
+            self.validate_charge(requested)?;
+        }
         match self.attribution {
             Attribution::PlatformFault => {
                 if self.usage_source != UsageSource::Zero || requested != Amount::ZERO {
@@ -119,7 +284,11 @@ impl ProcurementRequest {
             }
             Attribution::HoldOverrun => {
                 if requested <= reserved
-                    || self.hold_overrun_micro_cny == Amount::ZERO
+                    || self.hold_overrun_micro_cny.wide()
+                        != (self.cost_micro_cny.wide() * (requested.wide() - reserved.wide())
+                            + requested.wide()
+                            - 1)
+                            / requested.wide()
                     || self.usage_source == UsageSource::Zero
                 {
                     return Err(INVALID);
@@ -164,6 +333,12 @@ impl ProcurementRequest {
             "model": self.model.as_str(),
             "upstreamRequestId": self.upstream_request_id.as_deref(),
             "pricingVersion": self.pricing_version.as_str(),
+            "terminationReason": self.termination_reason,
+            "meteringStatus": self.status(),
+            "usageEvidence": self.usage_evidence.as_deref(),
+            "modelVersion": self.model_version.as_deref(),
+            "tokenizerVersion": self.tokenizer_version.as_deref(),
+            "tokenizerSha256": self.tokenizer_sha256.as_deref(),
             "usageSource": self.usage_source.as_str(),
             "attribution": self.attribution.as_str(),
             "estimatedInputTokens": self.estimated_input_tokens,
@@ -210,11 +385,11 @@ impl Record<'_> {
             "INSERT INTO billing_ai_procurement
              (attempt_id, hold_id, credit_period_id, order_id, product, owner_kind, owner_id,
               actor_user_id, task_id, prompt_id, provider, model, upstream_request_id,
-              pricing_version, usage_source, attribution, estimated_input_tokens,
+              pricing_version, termination_reason, metering_status, usage_evidence, model_version, tokenizer_version, tokenizer_sha256, usage_source, attribution, estimated_input_tokens,
               estimated_output_tokens, input_hit_tokens, input_miss_tokens, output_tokens,
               reserved_units, billed_units, released_units, cost_micro_cny,
               hold_overrun_micro_cny, abort_risk_micro_cny, fault_reason, occurred_at, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                      CAST(? AS INTEGER), CAST(? AS INTEGER), CAST(? AS INTEGER),
                      CAST(? AS INTEGER), CAST(? AS INTEGER), CAST(? AS INTEGER),
                      CAST(? AS INTEGER), CAST(? AS INTEGER), CAST(? AS INTEGER),
@@ -234,6 +409,12 @@ impl Record<'_> {
                 self.input.model.as_str().into(),
                 optional_text(self.input.upstream_request_id.as_deref()),
                 self.input.pricing_version.as_str().into(),
+                self.input.termination_reason.as_str().into(),
+                self.input.status().into(),
+                optional_text(self.input.usage_evidence.as_deref()),
+                optional_text(self.input.model_version.as_deref()),
+                optional_text(self.input.tokenizer_version.as_deref()),
+                optional_text(self.input.tokenizer_sha256.as_deref()),
                 self.input.usage_source.as_str().into(),
                 self.input.attribution.as_str().into(),
                 decimal(self.input.estimated_input_tokens),
@@ -270,6 +451,12 @@ impl Record<'_> {
             "model": self.input.model.as_str(),
             "upstreamRequestId": self.input.upstream_request_id.as_deref(),
             "pricingVersion": self.input.pricing_version.as_str(),
+            "terminationReason": self.input.termination_reason,
+            "meteringStatus": self.input.status(),
+            "usageEvidence": self.input.usage_evidence.as_deref(),
+            "modelVersion": self.input.model_version.as_deref(),
+            "tokenizerVersion": self.input.tokenizer_version.as_deref(),
+            "tokenizerSha256": self.input.tokenizer_sha256.as_deref(),
             "usageSource": self.input.usage_source.as_str(),
             "attribution": self.input.attribution.as_str(),
             "estimatedInputTokens": self.input.estimated_input_tokens,

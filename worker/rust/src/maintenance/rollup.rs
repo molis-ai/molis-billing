@@ -100,6 +100,7 @@ struct ProcurementRow {
     provider: String,
     model: String,
     attribution: String,
+    metering_status: String,
     estimated_input_tokens: Amount,
     estimated_output_tokens: Amount,
     input_hit_tokens: Amount,
@@ -115,6 +116,9 @@ struct ProcurementRow {
 #[derive(Default)]
 struct MonthlyDelta {
     calls: i128,
+    pending_calls: i128,
+    partial_calls: i128,
+    estimated_calls: i128,
     estimated_input_tokens: i128,
     estimated_output_tokens: i128,
     input_hit_tokens: i128,
@@ -139,6 +143,9 @@ struct ExistingMonthly {
     provider: String,
     model: String,
     call_count: Amount,
+    pending_calls: Amount,
+    partial_calls: Amount,
+    estimated_calls: Amount,
     estimated_input_tokens: Amount,
     estimated_output_tokens: Amount,
     input_hit_tokens: Amount,
@@ -172,7 +179,7 @@ fn bounded(value: i128) -> ApiResult<Amount> {
 async fn fetch_batch(db: &D1Database, cursor: Amount) -> ApiResult<Vec<ProcurementRow>> {
     let result = prepare(
         db,
-        "SELECT CAST(seq AS TEXT) AS seq, credit_period_id, order_id, provider, model, attribution,
+        "SELECT CAST(seq AS TEXT) AS seq, credit_period_id, order_id, provider, model, attribution, metering_status,
                 CAST(estimated_input_tokens AS TEXT) AS estimated_input_tokens,
                 CAST(estimated_output_tokens AS TEXT) AS estimated_output_tokens,
                 CAST(input_hit_tokens AS TEXT) AS input_hit_tokens,
@@ -211,6 +218,9 @@ fn existing_months(db: &D1Database, months: &BTreeSet<String>) -> ApiResult<D1Pr
     prepare(
         db,
         "SELECT month, provider, model, CAST(call_count AS TEXT) AS call_count,
+                CAST(pending_calls AS TEXT) AS pending_calls,
+                CAST(partial_calls AS TEXT) AS partial_calls,
+                CAST(estimated_calls AS TEXT) AS estimated_calls,
                 CAST(estimated_input_tokens AS TEXT) AS estimated_input_tokens,
                 CAST(estimated_output_tokens AS TEXT) AS estimated_output_tokens,
                 CAST(input_hit_tokens AS TEXT) AS input_hit_tokens,
@@ -252,6 +262,12 @@ fn upsert_monthly(
     let base = |current: Option<Amount>, value: i128| -> ApiResult<i128> {
         add_checked(current.map_or(0, |amount| amount.wide()), value)
     };
+    let pending_calls = base(existing.map(|row| row.pending_calls), delta.pending_calls)?;
+    let partial_calls = base(existing.map(|row| row.partial_calls), delta.partial_calls)?;
+    let estimated_calls = base(
+        existing.map(|row| row.estimated_calls),
+        delta.estimated_calls,
+    )?;
     let calls = base(existing.map(|row| row.call_count), delta.calls)?;
     let estimated_input_tokens = base(
         existing.map(|row| row.estimated_input_tokens),
@@ -287,15 +303,18 @@ fn upsert_monthly(
     prepare(
         db,
         "INSERT INTO billing_ai_monthly_rollup
-         (month, provider, model, call_count, estimated_input_tokens, estimated_output_tokens,
+         (month, provider, model, call_count, pending_calls, partial_calls, estimated_calls, estimated_input_tokens, estimated_output_tokens,
           input_hit_tokens, input_miss_tokens, output_tokens, cost_micro_cny, billed_units,
           platform_fault_micro_cny, hold_overrun_micro_cny, abort_risk_micro_cny, updated_at)
-         VALUES (?, ?, ?, CAST(? AS INTEGER), CAST(? AS INTEGER), CAST(? AS INTEGER),
+         VALUES (?, ?, ?, CAST(? AS INTEGER), CAST(? AS INTEGER), CAST(? AS INTEGER), CAST(? AS INTEGER), CAST(? AS INTEGER), CAST(? AS INTEGER),
                  CAST(? AS INTEGER), CAST(? AS INTEGER), CAST(? AS INTEGER),
                  CAST(? AS INTEGER), CAST(? AS INTEGER), CAST(? AS INTEGER),
                  CAST(? AS INTEGER), CAST(? AS INTEGER), ?)
          ON CONFLICT(month, provider, model) DO UPDATE SET
            call_count=excluded.call_count,
+           pending_calls=excluded.pending_calls,
+           partial_calls=excluded.partial_calls,
+           estimated_calls=excluded.estimated_calls,
            estimated_input_tokens=excluded.estimated_input_tokens,
            estimated_output_tokens=excluded.estimated_output_tokens,
            input_hit_tokens=excluded.input_hit_tokens,
@@ -312,6 +331,9 @@ fn upsert_monthly(
             provider.into(),
             model.into(),
             decimal(bounded(calls)?),
+            decimal(bounded(pending_calls)?),
+            decimal(bounded(partial_calls)?),
+            decimal(bounded(estimated_calls)?),
             decimal(bounded(estimated_input_tokens)?),
             decimal(bounded(estimated_output_tokens)?),
             decimal(bounded(input_hit_tokens)?),
@@ -371,6 +393,9 @@ async fn commit_batch(
         let monthly_delta = monthly
             .entry((month, row.provider.clone(), row.model.clone()))
             .or_default();
+        monthly_delta.pending_calls += i128::from(row.metering_status == "PENDING");
+        monthly_delta.partial_calls += i128::from(row.metering_status == "PARTIAL");
+        monthly_delta.estimated_calls += i128::from(row.metering_status == "ESTIMATED");
         monthly_delta.calls = monthly_delta
             .calls
             .checked_add(1)
